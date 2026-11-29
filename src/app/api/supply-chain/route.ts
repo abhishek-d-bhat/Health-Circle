@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db';
 import { requireRole } from '@/lib/session';
+import { triggerRestockNotificationsForMedicine } from '@/lib/notifications';
 
 function addDaysIso(days: number): string {
   const d = new Date();
@@ -112,7 +113,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Create Purchase Order
     const supplier_id = Number(body.supplier_id);
     const priority = String(body.priority || 'STANDARD');
     const notes = String(body.notes || '').trim();
@@ -243,8 +243,7 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ ok: true, status: nextStatus });
     }
 
-    // Receive PO -> create batches + stock movements atomically!
-    withTransaction(db, () => {
+    const replenishedMedIds = withTransaction(db, () => {
       const items = db
         .prepare(
           `SELECT poi.*, m.sku
@@ -261,6 +260,7 @@ export async function PATCH(req: NextRequest) {
       }>;
 
       const assignedExpiry = addDaysIso(expiryDays);
+      const medIds: number[] = [];
 
       for (const item of items) {
         const shortSku = String(item.sku || 'BATCH').split('-')[1] || 'LOT';
@@ -302,6 +302,8 @@ export async function PATCH(req: NextRequest) {
           `Received via Supply Chain ${po.po_number} (Batch ${batchNo})`,
           auth.user.id
         );
+
+        medIds.push(Number(item.medicine_id));
       }
 
       db.prepare(
@@ -309,9 +311,24 @@ export async function PATCH(req: NextRequest) {
          SET status = 'RECEIVED', received_at = datetime('now')
          WHERE id = ?`
       ).run(id);
+
+      return Array.from(new Set(medIds));
     });
 
-    return NextResponse.json({ ok: true, status: 'RECEIVED' });
+    // Automatically notify all waiting patients via In-App + Phone SMS + Email!
+    let notifiedPatientsCount = 0;
+    for (const medId of replenishedMedIds) {
+      notifiedPatientsCount += await triggerRestockNotificationsForMedicine(
+        db,
+        medId
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      status: 'RECEIVED',
+      notifiedPatientsCount,
+    });
   } catch (err) {
     console.error('Supply chain PATCH error:', err);
     return NextResponse.json(

@@ -16,7 +16,6 @@ function loadSqliteModule(): SqliteModule {
   if (typeof proc.getBuiltinModule === 'function') {
     return proc.getBuiltinModule('node:sqlite');
   }
-  // Fallback for Node runtimes without getBuiltinModule
   return eval('require')('node:sqlite') as SqliteModule;
 }
 
@@ -54,8 +53,9 @@ export function getDb(): DatabaseSyncInstance {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
 
-  initializeSchema(db);
+  initializeSchemaAndMigrate(db);
   seedIfEmpty(db);
+  seedStep2IfNeeded(db);
 
   globalForDb.__hcSqliteDb = db;
   return db;
@@ -76,22 +76,36 @@ export function withTransaction<T>(
   }
 }
 
-function initializeSchema(db: DatabaseSyncInstance): void {
+function hasColumn(
+  db: DatabaseSyncInstance,
+  tableName: string,
+  colName: string
+): boolean {
+  const cols = db
+    .prepare(`PRAGMA table_info(${tableName})`)
+    .all() as Array<{ name: string }>;
+  return cols.some((c) => c.name === colName);
+}
+
+function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
+  // 1. Base & Step 2 Tables
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       full_name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('DOCTOR', 'PHARMACY_ADMIN')),
+      role TEXT NOT NULL CHECK (role IN ('DOCTOR', 'PHARMACY_ADMIN', 'PATIENT')),
       department TEXT NOT NULL DEFAULT 'General',
       sub_role TEXT NOT NULL DEFAULT 'Staff',
       license_or_staff_id TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS patients (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id),
       mrn TEXT NOT NULL UNIQUE,
       full_name TEXT NOT NULL,
       date_of_birth TEXT NOT NULL,
@@ -112,7 +126,11 @@ function initializeSchema(db: DatabaseSyncInstance): void {
       doctor_id INTEGER NOT NULL REFERENCES users(id),
       scheduled_at TEXT NOT NULL,
       visit_type TEXT NOT NULL DEFAULT 'Outpatient Consultation',
-      status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW')),
+      status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('PENDING_ADMIN_APPROVAL', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW', 'REJECTED')),
+      booked_by_role TEXT NOT NULL DEFAULT 'DOCTOR',
+      admin_approved_by INTEGER REFERENCES users(id),
+      admin_confirmed_at TEXT,
+      admin_notes TEXT NOT NULL DEFAULT '',
       chief_complaint TEXT NOT NULL DEFAULT '',
       diagnosis TEXT NOT NULL DEFAULT '',
       vitals_bp TEXT NOT NULL DEFAULT '',
@@ -222,6 +240,141 @@ function initializeSchema(db: DatabaseSyncInstance): void {
       unit_cost REAL NOT NULL,
       batch_number_assigned TEXT,
       expiry_date_assigned TEXT
+    );
+  `);
+
+  // 2. Migrate existing Step 1 `users` table if its CHECK constraint lacks 'PATIENT'
+  const usersMeta = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+    )
+    .get() as { sql?: string } | undefined;
+
+  if (usersMeta?.sql && !usersMeta.sql.includes("'PATIENT'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        CREATE TABLE users_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          full_name TEXT NOT NULL,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('DOCTOR', 'PHARMACY_ADMIN', 'PATIENT')),
+          department TEXT NOT NULL DEFAULT 'General',
+          sub_role TEXT NOT NULL DEFAULT 'Staff',
+          license_or_staff_id TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO users_v2 (id, full_name, email, password_hash, role, department, sub_role, license_or_staff_id, created_at)
+        SELECT id, full_name, email, password_hash, role, department, sub_role, license_or_staff_id, created_at FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_v2 RENAME TO users;
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } else if (!hasColumn(db, 'users', 'phone')) {
+    db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
+  }
+
+  // 3. Migrate `patients` to add `user_id` if missing
+  if (!hasColumn(db, 'patients', 'user_id')) {
+    db.exec('ALTER TABLE patients ADD COLUMN user_id INTEGER REFERENCES users(id);');
+  }
+
+  // 4. Migrate existing Step 1 `consultations` table if its CHECK constraint lacks 'PENDING_ADMIN_APPROVAL'
+  const consultsMeta = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'consultations'"
+    )
+    .get() as { sql?: string } | undefined;
+
+  if (consultsMeta?.sql && !consultsMeta.sql.includes("'PENDING_ADMIN_APPROVAL'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        CREATE TABLE consultations_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          patient_id INTEGER NOT NULL REFERENCES patients(id),
+          doctor_id INTEGER NOT NULL REFERENCES users(id),
+          scheduled_at TEXT NOT NULL,
+          visit_type TEXT NOT NULL DEFAULT 'Outpatient Consultation',
+          status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('PENDING_ADMIN_APPROVAL', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW', 'REJECTED')),
+          booked_by_role TEXT NOT NULL DEFAULT 'DOCTOR',
+          admin_approved_by INTEGER REFERENCES users(id),
+          admin_confirmed_at TEXT,
+          admin_notes TEXT NOT NULL DEFAULT '',
+          chief_complaint TEXT NOT NULL DEFAULT '',
+          diagnosis TEXT NOT NULL DEFAULT '',
+          vitals_bp TEXT NOT NULL DEFAULT '',
+          vitals_hr INTEGER,
+          vitals_temp REAL,
+          clinical_notes TEXT NOT NULL DEFAULT '',
+          next_followup_date TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO consultations_v2
+          (id, patient_id, doctor_id, scheduled_at, visit_type, status, chief_complaint, diagnosis, vitals_bp, vitals_hr, vitals_temp, clinical_notes, next_followup_date, created_at)
+        SELECT
+          id, patient_id, doctor_id, scheduled_at, visit_type, status, chief_complaint, diagnosis, vitals_bp, vitals_hr, vitals_temp, clinical_notes, next_followup_date, created_at
+        FROM consultations;
+        DROP TABLE consultations;
+        ALTER TABLE consultations_v2 RENAME TO consultations;
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // 5. Create Step 2 Patient Portal & Notification Tables
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id),
+      category TEXT NOT NULL CHECK (category IN ('DOSAGE_REMINDER', 'STOCK_ARRIVED', 'APPOINTMENT_UPDATE', 'PRESCRIPTION_ISSUED')),
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      phone_recipient TEXT NOT NULL DEFAULT '',
+      email_recipient TEXT NOT NULL DEFAULT '',
+      sms_status TEXT NOT NULL DEFAULT 'DISPATCHED_SMS_GATEWAY',
+      email_status TEXT NOT NULL DEFAULT 'DISPATCHED_EMAIL_GATEWAY',
+      sms_payload TEXT NOT NULL DEFAULT '',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      related_entity_type TEXT NOT NULL DEFAULT '',
+      related_entity_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_alert_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id),
+      medicine_id INTEGER NOT NULL REFERENCES medicines(id),
+      prescription_id INTEGER REFERENCES prescriptions(id),
+      status TEXT NOT NULL DEFAULT 'WAITING' CHECK (status IN ('WAITING', 'NOTIFIED')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      notified_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS dose_intake_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id),
+      prescription_item_id INTEGER NOT NULL REFERENCES prescription_items(id) ON DELETE CASCADE,
+      dose_date TEXT NOT NULL,
+      slot TEXT NOT NULL CHECK (slot IN ('MORNING', 'AFTERNOON', 'NIGHT')),
+      status TEXT NOT NULL DEFAULT 'TAKEN' CHECK (status IN ('TAKEN', 'SKIPPED')),
+      taken_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(patient_id, prescription_item_id, dose_date, slot)
     );
   `);
 }
@@ -378,7 +531,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       insertMed.run('MED-CEF-1000', 'Monocef IV', 'Ceftriaxone Sodium', 'Emergency & Critical', 'Vial', '1000 mg', 'Vials', 100, 72.0, 'Rack C-3', 0, sup1).lastInsertRowid
     );
 
-    // Batches + Stock movements
     const insertBatch = db.prepare(`
       INSERT INTO medicine_batches (medicine_id, batch_number, expiry_date, quantity_received, quantity_remaining, unit_cost, supplier_id)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -421,28 +573,19 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       return bId;
     };
 
-    // Healthy stock
     addSeedBatch(mAmox, 'AMX-26A1', 165, 250, 180, 16.5, sup1);
     addSeedBatch(mAmox, 'AMX-26B4', 390, 240, 240, 17.0, sup1);
     const bMet = addSeedBatch(mMet, 'MET-26K9', 310, 700, 620, 4.5, sup2);
-    // Low stock (45 < 150)
     addSeedBatch(mAto, 'ATO-26C2', 210, 200, 45, 9.8, sup2);
-    // Low stock + Expiring soon (32 days!) + Cold chain
     addSeedBatch(mIns, 'LNT-26X8', 32, 60, 18, 510.0, sup3);
-    // Out of stock (0 remaining)
     addSeedBatch(mAzi, 'AZI-25Z1', 190, 150, 0, 18.0, sup1);
-    // Expiring soon batch (44 days) + healthy batch
     addSeedBatch(mAml, 'AML-26E1', 44, 120, 80, 5.8, sup2);
     addSeedBatch(mAml, 'AML-26H5', 410, 300, 300, 6.0, sup2);
-    // Low stock (28 < 80)
     addSeedBatch(mPan, 'PAN-26M3', 260, 100, 28, 41.0, sup4);
-    // Healthy
     addSeedBatch(mSal, 'SAL-26R2', 340, 150, 140, 108.0, sup4);
     addSeedBatch(mPcm, 'PCM-26T7', 480, 1000, 920, 2.1, sup4);
-    // Out of stock critical antibiotic
     addSeedBatch(mCef, 'CEF-26D0', 220, 120, 0, 52.0, sup1);
 
-    // Patients
     const insertPatient = db.prepare(`
       INSERT INTO patients (mrn, full_name, date_of_birth, gender, blood_group, phone, email, address, allergies, chronic_conditions, primary_doctor_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -524,7 +667,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       ).lastInsertRowid
     );
 
-    // Consultations
     const insertConsult = db.prepare(`
       INSERT INTO consultations (patient_id, doctor_id, scheduled_at, visit_type, status, chief_complaint, diagnosis, vitals_bp, vitals_hr, vitals_temp, clinical_notes, next_followup_date)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -591,7 +733,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       isoDateOffset(7)
     );
 
-    // Prescriptions
     const insertRx = db.prepare(`
       INSERT INTO prescriptions (rx_number, patient_id, doctor_id, consultation_id, diagnosis_summary, notes, status, dispensed_by, dispensed_at, pharmacist_notes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -601,7 +742,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    // 1 Dispensed prescription
     const rx1 = Number(
       insertRx.run(
         'RX-2026-401',
@@ -620,7 +760,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
     insertRxItem.run(rx1, mAml, '1 tablet once daily in the morning', 30, 30, 30);
     insertMove.run(mMet, bMet, 'DISPENSE_OUT', -60, 'Dispensed against RX-2026-401 (Rajeshwari Iyer)', pharm1);
 
-    // 2 Pending prescriptions in Pharmacy Dispensing Queue
     const rx2 = Number(
       insertRx.run(
         'RX-2026-402',
@@ -654,7 +793,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
     insertRxItem.run(rx3, mSal, '2 puffs every 6 hours as needed for wheezing', 14, 1, 0);
     insertRxItem.run(rx3, mPcm, '1 tablet thrice daily after food for fever', 5, 15, 0);
 
-    // Supply Chain Purchase Orders
     const insertPO = db.prepare(`
       INSERT INTO purchase_orders (po_number, supplier_id, created_by, status, priority, expected_delivery, received_at, total_amount, notes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -664,7 +802,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    // PO 1: IN_TRANSIT emergency stockout replenishment for Azithromycin & Ceftriaxone
     const po1 = Number(
       insertPO.run(
         'PO-2026-801',
@@ -681,7 +818,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
     insertPOItem.run(po1, mAzi, 300, 18.0, null, null);
     insertPOItem.run(po1, mCef, 125, 51.2, null, null);
 
-    // PO 2: ORDERED cold-chain replenishment for Insulin Glargine
     const po2 = Number(
       insertPO.run(
         'PO-2026-802',
@@ -696,5 +832,162 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       ).lastInsertRowid
     );
     insertPOItem.run(po2, mIns, 80, 510.0, null, null);
+  });
+}
+
+/**
+ * Idempotently seeds Step 2 Patient Portal accounts, out-of-stock waiting subscription,
+ * pending admin appointment approval sample, and initial multi-channel notifications
+ * even when upgrading an existing Step 1 SQLite database!
+ */
+function seedStep2IfNeeded(db: DatabaseSyncInstance): void {
+  const patUserCnt = db
+    .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'PATIENT'")
+    .get() as { cnt: number | bigint };
+
+  if (Number(patUserCnt.cnt) > 0) {
+    return;
+  }
+
+  withTransaction(db, () => {
+    const patientPassHash = hashPasswordSync('Patient@123');
+
+    const pRajeshwari = db
+      .prepare("SELECT * FROM patients WHERE mrn = 'HC-2026-1001'")
+      .get() as
+      | { id: number; full_name: string; email: string; phone: string; primary_doctor_id: number }
+      | undefined;
+
+    const pKavya = db
+      .prepare("SELECT * FROM patients WHERE mrn = 'HC-2026-1005'")
+      .get() as
+      | { id: number; full_name: string; email: string; phone: string; primary_doctor_id: number }
+      | undefined;
+
+    const insertPatientUser = db.prepare(`
+      INSERT INTO users (full_name, email, password_hash, role, department, sub_role, license_or_staff_id, phone)
+      VALUES (?, ?, ?, 'PATIENT', 'Outpatient Care', 'Registered Patient', ?, ?)
+    `);
+
+    if (pRajeshwari) {
+      const existingU1 = db
+        .prepare('SELECT id FROM users WHERE email = ?')
+        .get(pRajeshwari.email) as { id: number } | undefined;
+
+      const u1Id = existingU1
+        ? Number(existingU1.id)
+        : Number(
+            insertPatientUser.run(
+              pRajeshwari.full_name,
+              pRajeshwari.email,
+              patientPassHash,
+              'HC-2026-1001',
+              pRajeshwari.phone
+            ).lastInsertRowid
+          );
+
+      db.prepare('UPDATE patients SET user_id = ? WHERE id = ?').run(
+        u1Id,
+        pRajeshwari.id
+      );
+
+      // Seed a Patient-requested Appointment awaiting Administrator confirmation
+      db.prepare(
+        `INSERT INTO consultations
+         (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, chief_complaint, clinical_notes)
+         VALUES (?, ?, ?, 'Follow-up Visit', 'PENDING_ADMIN_APPROVAL', 'PATIENT', ?, ?)`
+      ).run(
+        pRajeshwari.id,
+        pRajeshwari.primary_doctor_id || 1,
+        isoDateTimeOffset(2, 11, 30),
+        'Follow-up blood sugar & blood pressure review requested via Patient Portal',
+        'Requested by patient; awaiting Administrator slot confirmation.'
+      );
+
+      // Seed initial Dosage Reminder notification (SMS + Email logged)
+      db.prepare(
+        `INSERT INTO notifications
+         (patient_id, category, title, message, phone_recipient, email_recipient, sms_status, email_status, sms_payload, is_read, related_entity_type)
+         VALUES (?, 'DOSAGE_REMINDER', ?, ?, ?, ?, 'DISPATCHED_SMS_GATEWAY', 'DISPATCHED_EMAIL_GATEWAY', ?, 0, 'PRESCRIPTION')`
+      ).run(
+        pRajeshwari.id,
+        'Daily Medication Dosage Reminder (RX-2026-401)',
+        'Reminder to take Glycomet SR 500 mg (1 tablet after breakfast & dinner) and Stamlo 5 mg (1 tablet in the morning).',
+        pRajeshwari.phone,
+        pRajeshwari.email,
+        `[Health-Circle HC-2026-1001] Dosage Reminder: Take Glycomet SR 500mg (Morning & Night) + Stamlo 5mg (Morning).`
+      );
+    }
+
+    if (pKavya) {
+      const existingU2 = db
+        .prepare('SELECT id FROM users WHERE email = ?')
+        .get(pKavya.email) as { id: number } | undefined;
+
+      const u2Id = existingU2
+        ? Number(existingU2.id)
+        : Number(
+            insertPatientUser.run(
+              pKavya.full_name,
+              pKavya.email,
+              patientPassHash,
+              'HC-2026-1005',
+              pKavya.phone
+            ).lastInsertRowid
+          );
+
+      db.prepare('UPDATE patients SET user_id = ? WHERE id = ?').run(
+        u2Id,
+        pKavya.id
+      );
+
+      // Give Kavya a PENDING prescription for out-of-stock Azithromycin 500 mg so when PO-2026-801 arrives, she immediately gets a STOCK_ARRIVED alert!
+      const aziMed = db
+        .prepare("SELECT id FROM medicines WHERE sku = 'MED-AZI-500'")
+        .get() as { id: number } | undefined;
+
+      if (aziMed) {
+        const maxRx = db
+          .prepare('SELECT COALESCE(MAX(id), 0) AS m FROM prescriptions')
+          .get() as { m: number | bigint };
+        const rxNo = `RX-2026-${401 + Number(maxRx.m)}`;
+
+        const rxKavya = Number(
+          db
+            .prepare(
+              `INSERT INTO prescriptions
+               (rx_number, patient_id, doctor_id, diagnosis_summary, notes, status)
+               VALUES (?, ?, ?, 'Acute Bacterial Rhinosinusitis', 'Pharmacy currently awaiting Azithromycin restock; patient subscribed for instant restock SMS & Email alert.', 'PENDING')`
+            )
+            .run(rxNo, pKavya.id, pKavya.primary_doctor_id || 1).lastInsertRowid
+        );
+
+        db.prepare(
+          `INSERT INTO prescription_items
+           (prescription_id, medicine_id, dosage_instruction, duration_days, quantity_prescribed, quantity_dispensed)
+           VALUES (?, ?, '1 tablet once daily in the morning before food', 5, 5, 0)`
+        ).run(rxKavya, aziMed.id);
+
+        db.prepare(
+          `INSERT INTO stock_alert_subscriptions
+           (patient_id, medicine_id, prescription_id, status)
+           VALUES (?, ?, ?, 'WAITING')`
+        ).run(pKavya.id, aziMed.id, rxKavya);
+
+        db.prepare(
+          `INSERT INTO notifications
+           (patient_id, category, title, message, phone_recipient, email_recipient, sms_status, email_status, sms_payload, is_read, related_entity_type, related_entity_id)
+           VALUES (?, 'PRESCRIPTION_ISSUED', ?, ?, ?, ?, 'DISPATCHED_SMS_GATEWAY', 'DISPATCHED_EMAIL_GATEWAY', ?, 0, 'PRESCRIPTION', ?)`
+        ).run(
+          pKavya.id,
+          `New E-Prescription Issued (${rxNo}) — Restock Watch Active`,
+          `Dr. Aarav Mehta prescribed Azithral 500 (500 mg). It is temporarily out of stock at the hospital pharmacy; you will automatically receive an SMS & Email as soon as stock arrives.`,
+          pKavya.phone,
+          pKavya.email,
+          `[Health-Circle HC-2026-1005] ${rxNo}: Azithral 500mg prescribed. Out of stock currently — we will SMS & Email you immediately on restock.`,
+          rxKavya
+        );
+      }
+    }
   });
 }

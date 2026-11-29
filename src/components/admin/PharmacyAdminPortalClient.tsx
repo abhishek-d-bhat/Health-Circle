@@ -7,19 +7,23 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  BellRing,
   Boxes,
+  CalendarCheck2,
   CheckCircle2,
   ClipboardCheck,
   Clock,
   History,
   Layers,
   LogOut,
+  Mail,
   PackageCheck,
   PackagePlus,
   Pill,
   Plus,
   RefreshCw,
   Search,
+  Smartphone,
   Snowflake,
   Trash2,
   Truck,
@@ -27,8 +31,10 @@ import {
 } from 'lucide-react';
 import type {
   AuthUser,
+  Consultation,
   Medicine,
   MedicineBatch,
+  PatientNotification,
   Prescription,
   PurchaseOrder,
   StockMovement,
@@ -37,6 +43,7 @@ import type {
 
 type AdminTab =
   | 'overview'
+  | 'appointments'
   | 'inventory'
   | 'batches'
   | 'dispensing'
@@ -69,6 +76,10 @@ export default function PharmacyAdminPortalClient({
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
+  const [appointments, setAppointments] = useState<Consultation[]>([]);
+  const [notificationsLog, setNotificationsLog] = useState<
+    PatientNotification[]
+  >([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{
     type: 'success' | 'error';
@@ -79,9 +90,15 @@ export default function PharmacyAdminPortalClient({
   const [medSearch, setMedSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<string>('ALL');
   const [rxFilter, setRxFilter] = useState<string>('PENDING');
+  const [apptFilter, setApptFilter] = useState<string>(
+    'PENDING_ADMIN_APPROVAL'
+  );
   const [pharmacistNotesMap, setPharmacistNotesMap] = useState<
     Record<number, string>
   >({});
+  const [adminNotesMap, setAdminNotesMap] = useState<Record<number, string>>(
+    {}
+  );
 
   // Modals
   const [showAddSkuModal, setShowAddSkuModal] = useState(false);
@@ -153,16 +170,18 @@ export default function PharmacyAdminPortalClient({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [medRes, rxRes, scRes] = await Promise.all([
+      const [medRes, rxRes, scRes, apptRes] = await Promise.all([
         fetch('/api/medicines?include_details=1'),
         fetch('/api/prescriptions'),
         fetch('/api/supply-chain'),
+        fetch('/api/admin/appointments'),
       ]);
 
-      const [medData, rxData, scData] = await Promise.all([
+      const [medData, rxData, scData, apptData] = await Promise.all([
         medRes.json(),
         rxRes.json(),
         scRes.json(),
+        apptRes.json(),
       ]);
 
       if (medData.medicines) setMedicines(medData.medicines);
@@ -171,10 +190,14 @@ export default function PharmacyAdminPortalClient({
       if (rxData.prescriptions) setPrescriptions(rxData.prescriptions);
       if (scData.suppliers) setSuppliers(scData.suppliers);
       if (scData.purchaseOrders) setPurchaseOrders(scData.purchaseOrders);
+      if (apptData.appointments) setAppointments(apptData.appointments);
+      if (apptData.notificationsLog)
+        setNotificationsLog(apptData.notificationsLog);
     } catch {
       setBanner({
         type: 'error',
-        message: 'Failed to synchronize pharmacy inventory & supply chain data.',
+        message:
+          'Failed to synchronize pharmacy inventory, supply chain & appointment data.',
       });
     } finally {
       setLoading(false);
@@ -193,7 +216,10 @@ export default function PharmacyAdminPortalClient({
 
   function openQuickRestockPO(med: Medicine) {
     const supplierId = med.preferred_supplier_id || suppliers[0]?.id || 0;
-    const suggestedQty = Math.max(med.reorder_level * 2 - med.available_stock, 100);
+    const suggestedQty = Math.max(
+      med.reorder_level * 2 - med.available_stock,
+      100
+    );
     setPoForm({
       supplier_id: supplierId,
       priority:
@@ -231,12 +257,16 @@ export default function PharmacyAdminPortalClient({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...skuForm,
-        preferred_supplier_id: skuForm.preferred_supplier_id || suppliers[0]?.id,
+        preferred_supplier_id:
+          skuForm.preferred_supplier_id || suppliers[0]?.id,
       }),
     });
     const data = await res.json();
     if (!res.ok) {
-      setBanner({ type: 'error', message: data.error || 'Could not add medicine SKU.' });
+      setBanner({
+        type: 'error',
+        message: data.error || 'Could not add medicine SKU.',
+      });
       return;
     }
     setShowAddSkuModal(false);
@@ -260,13 +290,20 @@ export default function PharmacyAdminPortalClient({
     });
     const data = await res.json();
     if (!res.ok) {
-      setBanner({ type: 'error', message: data.error || 'Failed to add batch.' });
+      setBanner({
+        type: 'error',
+        message: data.error || 'Failed to add batch.',
+      });
       return;
     }
     setShowAddBatchModal(false);
+    const restockAlertText =
+      data.notifiedPatientsCount > 0
+        ? ` Automatically notified ${data.notifiedPatientsCount} waiting patient(s) via Phone SMS & Email that their medicine has arrived!`
+        : '';
     setBanner({
       type: 'success',
-      message: `Batch ${batchForm.batch_number.toUpperCase()} added to live stock.`,
+      message: `Batch ${batchForm.batch_number.toUpperCase()} added to live stock.${restockAlertText}`,
     });
     loadData();
   }
@@ -291,10 +328,15 @@ export default function PharmacyAdminPortalClient({
             : `Cycle count stock adjustment (${delta > 0 ? '+' : ''}${delta})`,
       }),
     });
+    const data = await res.json();
     if (res.ok) {
+      const restockText =
+        data.notifiedPatientsCount > 0
+          ? ` (${data.notifiedPatientsCount} waiting patient(s) notified via SMS & Email!)`
+          : '';
       setBanner({
         type: 'success',
-        message: 'Batch stock quantity updated and logged in audit trail.',
+        message: `Batch stock quantity updated and logged in audit trail.${restockText}`,
       });
       loadData();
     }
@@ -320,7 +362,7 @@ export default function PharmacyAdminPortalClient({
       type: 'success',
       message: `Prescription ${
         data.status === 'DISPENSED' ? 'fully dispensed' : 'partially dispensed'
-      } (${data.unitsDispensed} units deducted via FEFO).`,
+      } (${data.unitsDispensed} units deducted via FEFO; dosage SMS & Email sent to patient).`,
     });
     loadData();
   }
@@ -350,7 +392,10 @@ export default function PharmacyAdminPortalClient({
     });
     const data = await res.json();
     if (!res.ok) {
-      setBanner({ type: 'error', message: data.error || 'Failed to issue PO.' });
+      setBanner({
+        type: 'error',
+        message: data.error || 'Failed to issue PO.',
+      });
       return;
     }
     setShowCreatePOModal(false);
@@ -379,11 +424,15 @@ export default function PharmacyAdminPortalClient({
       });
       return;
     }
+    const notifiedText =
+      status === 'RECEIVED' && data.notifiedPatientsCount > 0
+        ? ` Automatically notified ${data.notifiedPatientsCount} waiting patient(s) via Phone SMS & Email that their out-of-stock medicine has arrived!`
+        : '';
     setBanner({
       type: 'success',
       message:
         status === 'RECEIVED'
-          ? 'Shipment received! New medicine batches ingested and live stock updated.'
+          ? `Shipment received! New medicine batches ingested into live stock.${notifiedText}`
           : `Purchase Order status updated to ${status.replace('_', ' ')}.`,
     });
     loadData();
@@ -424,8 +473,42 @@ export default function PharmacyAdminPortalClient({
     loadData();
   }
 
+  async function handleAppointmentDecision(
+    apptId: number,
+    decision: 'CONFIRM' | 'REJECT'
+  ) {
+    setBanner(null);
+    const res = await fetch('/api/admin/appointments', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: apptId,
+        decision,
+        admin_notes: adminNotesMap[apptId] || '',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setBanner({
+        type: 'error',
+        message: data.error || 'Failed to update appointment confirmation.',
+      });
+      return;
+    }
+    setBanner({
+      type: 'success',
+      message:
+        decision === 'CONFIRM'
+          ? 'Appointment CONFIRMED! Added to Doctor schedule and confirmation dispatched to Patient via Phone SMS & Email.'
+          : 'Appointment request declined; update dispatched to Patient via Phone SMS & Email.',
+    });
+    loadData();
+  }
+
   // Computed metrics
-  const outOfStockMeds = medicines.filter((m) => m.stock_status === 'OUT_OF_STOCK');
+  const outOfStockMeds = medicines.filter(
+    (m) => m.stock_status === 'OUT_OF_STOCK'
+  );
   const lowStockMeds = medicines.filter((m) => m.stock_status === 'LOW_STOCK');
   const expiringSoonBatches = batches.filter((b) => {
     if (b.quantity_remaining <= 0) return false;
@@ -442,14 +525,19 @@ export default function PharmacyAdminPortalClient({
   const openPOCount = purchaseOrders.filter(
     (po) => po.status === 'ORDERED' || po.status === 'IN_TRANSIT'
   ).length;
+  const pendingApptApprovals = appointments.filter(
+    (a) => a.status === 'PENDING_ADMIN_APPROVAL'
+  );
 
   const filteredMedicines = medicines.filter((m) => {
     if (stockFilter === 'OUT_OF_STOCK' && m.stock_status !== 'OUT_OF_STOCK')
       return false;
     if (stockFilter === 'LOW_STOCK' && m.stock_status !== 'LOW_STOCK')
       return false;
-    if (stockFilter === 'IN_STOCK' && m.stock_status !== 'IN_STOCK') return false;
-    if (stockFilter === 'COLD_CHAIN' && m.requires_cold_chain !== 1) return false;
+    if (stockFilter === 'IN_STOCK' && m.stock_status !== 'IN_STOCK')
+      return false;
+    if (stockFilter === 'COLD_CHAIN' && m.requires_cold_chain !== 1)
+      return false;
 
     if (!medSearch.trim()) return true;
     const q = medSearch.toLowerCase();
@@ -470,6 +558,10 @@ export default function PharmacyAdminPortalClient({
     return r.status === rxFilter;
   });
 
+  const filteredAppointments = appointments.filter((a) =>
+    apptFilter === 'ALL' ? true : a.status === apptFilter
+  );
+
   return (
     <div className="min-h-screen flex bg-slate-50">
       {/* Sidebar */}
@@ -479,9 +571,11 @@ export default function PharmacyAdminPortalClient({
             <Boxes className="h-5 w-5" />
           </div>
           <div>
-            <div className="font-bold text-white leading-tight">Health-Circle</div>
+            <div className="font-bold text-white leading-tight">
+              Health-Circle
+            </div>
             <div className="text-[11px] text-indigo-400 font-medium">
-              Pharmacy &amp; Supply Chain Admin
+              Pharmacy &amp; Operations Admin
             </div>
           </div>
         </div>
@@ -502,6 +596,25 @@ export default function PharmacyAdminPortalClient({
             {outOfStockMeds.length + lowStockMeds.length > 0 && (
               <span className="text-xs px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300">
                 {outOfStockMeds.length + lowStockMeds.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => setActiveTab('appointments')}
+            className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'appointments'
+                ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
+                : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <CalendarCheck2 className="h-4 w-4" />
+              Appt Confirmations
+            </span>
+            {pendingApptApprovals.length > 0 && (
+              <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/25 text-amber-300">
+                {pendingApptApprovals.length}
               </span>
             )}
           </button>
@@ -610,7 +723,9 @@ export default function PharmacyAdminPortalClient({
           <div>
             <h1 className="text-lg font-bold text-slate-900">
               {activeTab === 'overview' &&
-                'Pharmacy Stock & Supply Chain Command Center'}
+                'Pharmacy Stock, Supply Chain & Operations Command'}
+              {activeTab === 'appointments' &&
+                'Patient Appointment Confirmation & SMS/Email Dispatch'}
               {activeTab === 'inventory' && 'Hospital Medicine Stock Ledger'}
               {activeTab === 'batches' &&
                 'FEFO Batch Expiry Control & Stock Audit Log'}
@@ -702,6 +817,31 @@ export default function PharmacyAdminPortalClient({
           {/* OVERVIEW TAB */}
           {activeTab === 'overview' && (
             <div className="space-y-6">
+              {/* Pending Patient Appointment Confirmations Banner */}
+              {pendingApptApprovals.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <CalendarCheck2 className="h-5 w-5 text-amber-700 shrink-0" />
+                    <div className="text-xs text-amber-900">
+                      <span className="font-bold text-sm">
+                        {pendingApptApprovals.length} Patient Appointment Request(s)
+                        Awaiting Administrator Confirmation
+                      </span>
+                      <p className="mt-0.5">
+                        Patients cannot self-confirm doctor visits. Review and
+                        confirm slots to notify patients via Phone SMS &amp; Email.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setActiveTab('appointments')}
+                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0"
+                  >
+                    Review &amp; Confirm ({pendingApptApprovals.length})
+                  </button>
+                </div>
+              )}
+
               {/* KPI Strip */}
               <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -712,7 +852,10 @@ export default function PharmacyAdminPortalClient({
                     {medicines.length}
                   </div>
                   <div className="text-xs text-slate-500 mt-1">
-                    ₹{totalValuation.toLocaleString('en-IN', { maximumFractionDigits: 0 })}{' '}
+                    ₹
+                    {totalValuation.toLocaleString('en-IN', {
+                      maximumFractionDigits: 0,
+                    })}{' '}
                     stock value
                   </div>
                 </div>
@@ -726,7 +869,7 @@ export default function PharmacyAdminPortalClient({
                     {outOfStockMeds.length}
                   </div>
                   <div className="text-xs text-rose-600/90 mt-1">
-                    Immediate restock required
+                    Patients auto-notified on restock
                   </div>
                 </div>
 
@@ -779,8 +922,8 @@ export default function PharmacyAdminPortalClient({
                         Stockout &amp; Low-Stock Replenishment Alerts
                       </h2>
                       <p className="text-xs text-slate-500">
-                        One-click Purchase Order generation for Inventory &amp;
-                        Supply Chain Managers
+                        Receiving stock automatically dispatches SMS &amp; Email
+                        restock alerts to waiting patients
                       </p>
                     </div>
                     <button
@@ -821,10 +964,10 @@ export default function PharmacyAdminPortalClient({
                             )}
                           </div>
                           <div className="text-xs text-slate-500 mt-1">
-                            Available: <strong>{m.available_stock}</strong> {m.unit}{' '}
-                            &bull; Reorder Level: <strong>{m.reorder_level}</strong>{' '}
-                            &bull; Preferred Vendor:{' '}
-                            {m.preferred_supplier_name || 'Any'}
+                            Available: <strong>{m.available_stock}</strong>{' '}
+                            {m.unit} &bull; Reorder Level:{' '}
+                            <strong>{m.reorder_level}</strong> &bull; Preferred
+                            Vendor: {m.preferred_supplier_name || 'Any'}
                           </div>
                         </div>
 
@@ -846,7 +989,8 @@ export default function PharmacyAdminPortalClient({
                     ))}
                     {outOfStockMeds.length + lowStockMeds.length === 0 && (
                       <div className="p-8 text-center text-sm text-slate-500">
-                        All hospital formulary medicines are above reorder thresholds!
+                        All hospital formulary medicines are above reorder
+                        thresholds!
                       </div>
                     )}
                   </div>
@@ -854,44 +998,6 @@ export default function PharmacyAdminPortalClient({
 
                 {/* Expiring Soon FEFO Radar + Active Inbound Shipments */}
                 <div className="space-y-6">
-                  <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                    <div className="px-5 py-4 border-b border-slate-200">
-                      <h2 className="text-sm font-bold text-slate-900">
-                        FEFO Expiry Watch (&le; 90 Days)
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        Batches prioritized first during dispensing
-                      </p>
-                    </div>
-                    <div className="divide-y divide-slate-100">
-                      {expiringSoonBatches.map((b) => {
-                        const days = daysUntil(b.expiry_date);
-                        return (
-                          <div key={b.id} className="p-4 text-xs">
-                            <div className="flex items-center justify-between font-semibold text-slate-900">
-                              <span>{b.medicine_name}</span>
-                              <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
-                                {days} days left
-                              </span>
-                            </div>
-                            <div className="text-slate-500 mt-1 flex items-center justify-between">
-                              <span>Batch: {b.batch_number}</span>
-                              <span>
-                                Rem: <strong>{b.quantity_remaining}</strong> (Exp:{' '}
-                                {b.expiry_date})
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                      {expiringSoonBatches.length === 0 && (
-                        <div className="p-5 text-xs text-slate-500 text-center">
-                          No active batches expiring within 90 days.
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
                   <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
                     <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
                       <h2 className="text-sm font-bold text-slate-900">
@@ -938,6 +1044,241 @@ export default function PharmacyAdminPortalClient({
                         ))}
                     </div>
                   </div>
+
+                  <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                    <div className="px-5 py-4 border-b border-slate-200">
+                      <h2 className="text-sm font-bold text-slate-900">
+                        FEFO Expiry Watch (&le; 90 Days)
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Batches prioritized first during dispensing
+                      </p>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {expiringSoonBatches.map((b) => {
+                        const days = daysUntil(b.expiry_date);
+                        return (
+                          <div key={b.id} className="p-4 text-xs">
+                            <div className="flex items-center justify-between font-semibold text-slate-900">
+                              <span>{b.medicine_name}</span>
+                              <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                                {days} days left
+                              </span>
+                            </div>
+                            <div className="text-slate-500 mt-1 flex items-center justify-between">
+                              <span>Batch: {b.batch_number}</span>
+                              <span>
+                                Rem: <strong>{b.quantity_remaining}</strong>{' '}
+                                (Exp: {b.expiry_date})
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {expiringSoonBatches.length === 0 && (
+                        <div className="p-5 text-xs text-slate-500 text-center">
+                          No active batches expiring within 90 days.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* PATIENT APPOINTMENT CONFIRMATIONS + NOTIFICATION DISPATCH LOG TAB */}
+          {activeTab === 'appointments' && (
+            <div className="grid lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200">
+                  <div className="flex items-center gap-2">
+                    {[
+                      {
+                        id: 'PENDING_ADMIN_APPROVAL',
+                        label: `Pending Approval (${pendingApptApprovals.length})`,
+                      },
+                      { id: 'SCHEDULED', label: 'Confirmed' },
+                      { id: 'ALL', label: 'All Appointments' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        onClick={() => setApptFilter(f.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                          apptFilter === f.id
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  {filteredAppointments.map((a) => {
+                    const isPending = a.status === 'PENDING_ADMIN_APPROVAL';
+                    return (
+                      <div
+                        key={a.id}
+                        className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-sm text-slate-900">
+                                {a.patient_name}
+                              </span>
+                              <span className="text-xs font-mono text-slate-500">
+                                ({a.patient_mrn})
+                              </span>
+                              {a.booked_by_role === 'PATIENT' && (
+                                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
+                                  Requested by Patient
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-500 mt-1">
+                              Phone: <strong>{a.patient_phone || 'N/A'}</strong>{' '}
+                              &bull; Email:{' '}
+                              <strong>{a.patient_email || 'N/A'}</strong>
+                            </div>
+                          </div>
+
+                          <span
+                            className={`text-xs font-semibold px-3 py-1 rounded-full ${
+                              isPending
+                                ? 'bg-amber-100 text-amber-800'
+                                : a.status === 'SCHEDULED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : a.status === 'REJECTED'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {isPending
+                              ? 'PENDING ADMIN CONFIRMATION'
+                              : a.status}
+                          </span>
+                        </div>
+
+                        <div className="text-xs space-y-1 text-slate-700">
+                          <div>
+                            <strong>Respective Doctor:</strong> {a.doctor_name}{' '}
+                            ({a.doctor_department}) &bull;{' '}
+                            <strong>Visit Type:</strong> {a.visit_type}
+                          </div>
+                          <div>
+                            <strong>Requested Date &amp; Time:</strong>{' '}
+                            {new Date(a.scheduled_at).toLocaleString([], {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </div>
+                          <div>
+                            <strong>Reason / Symptoms:</strong>{' '}
+                            {a.chief_complaint}
+                          </div>
+                        </div>
+
+                        {isPending ? (
+                          <div className="pt-2 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                            <input
+                              type="text"
+                              value={adminNotesMap[a.id] || ''}
+                              onChange={(e) =>
+                                setAdminNotesMap({
+                                  ...adminNotesMap,
+                                  [a.id]: e.target.value,
+                                })
+                              }
+                              placeholder="Optional Admin confirmation note (e.g. OPD Room 204, arrive 15m early)..."
+                              className="flex-1 px-3 py-2 text-xs rounded-xl border border-slate-300"
+                            />
+                            <button
+                              onClick={() =>
+                                handleAppointmentDecision(a.id, 'CONFIRM')
+                              }
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0"
+                            >
+                              Confirm &amp; Send SMS/Email
+                            </button>
+                            <button
+                              onClick={() =>
+                                handleAppointmentDecision(a.id, 'REJECT')
+                              }
+                              className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold shrink-0"
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        ) : (
+                          a.admin_notes && (
+                            <div className="text-xs text-slate-600 bg-slate-50 rounded-xl px-3.5 py-2">
+                              <strong>Admin Note:</strong> {a.admin_notes}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {filteredAppointments.length === 0 && (
+                    <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+                      No appointments matching this filter.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Outbound SMS & Email Notification Dispatch Audit Log */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden h-fit">
+                <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
+                  <BellRing className="h-4 w-4 text-indigo-600" />
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Patient SMS &amp; Email Dispatch Log
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Dosage, restock &amp; booking confirmation alerts
+                    </p>
+                  </div>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-[620px] overflow-y-auto">
+                  {notificationsLog.map((n) => (
+                    <div key={n.id} className="p-3.5 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-900">
+                          {n.patient_name} ({n.patient_mrn})
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                            n.category === 'STOCK_ARRIVED'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : n.category === 'DOSAGE_REMINDER'
+                              ? 'bg-sky-100 text-sky-800'
+                              : 'bg-indigo-100 text-indigo-800'
+                          }`}
+                        >
+                          {n.category.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div className="font-medium text-slate-800">
+                        {n.title}
+                      </div>
+                      <div className="text-[11px] text-slate-500 flex flex-col gap-0.5">
+                        <span className="inline-flex items-center gap-1">
+                          <Smartphone className="h-3 w-3 text-emerald-600" />
+                          {n.phone_recipient} ({n.sms_status})
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Mail className="h-3 w-3 text-sky-600" />
+                          {n.email_recipient} ({n.email_status})
+                        </span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -997,7 +1338,8 @@ export default function PharmacyAdminPortalClient({
                       const pct = Math.min(
                         100,
                         Math.round(
-                          (m.available_stock / Math.max(m.reorder_level * 2, 1)) *
+                          (m.available_stock /
+                            Math.max(m.reorder_level * 2, 1)) *
                             100
                         )
                       );
@@ -1107,8 +1449,8 @@ export default function PharmacyAdminPortalClient({
                       Medicine Batch &amp; Expiry Ledger (FEFO Sorted)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Earliest-expiring valid batches are deducted first during Rx
-                      dispensing
+                      Earliest-expiring valid batches are deducted first during
+                      Rx dispensing
                     </p>
                   </div>
                   <button
@@ -1141,7 +1483,8 @@ export default function PharmacyAdminPortalClient({
                       {batches.map((b) => {
                         const dLeft = daysUntil(b.expiry_date);
                         const isExpired = dLeft !== null && dLeft < 0;
-                        const isSoon = dLeft !== null && dLeft >= 0 && dLeft <= 90;
+                        const isSoon =
+                          dLeft !== null && dLeft >= 0 && dLeft <= 90;
                         return (
                           <tr key={b.id} className="hover:bg-slate-50/70">
                             <td className="py-3 px-4 font-mono font-semibold text-slate-900">
@@ -1168,9 +1511,7 @@ export default function PharmacyAdminPortalClient({
                                     : 'bg-slate-100 text-slate-600'
                                 }`}
                               >
-                                {isExpired
-                                  ? 'EXPIRED'
-                                  : `${dLeft}d remaining`}
+                                {isExpired ? 'EXPIRED' : `${dLeft}d remaining`}
                               </span>
                             </td>
                             <td className="py-3 px-4 font-semibold text-slate-900">
@@ -1234,7 +1575,9 @@ export default function PharmacyAdminPortalClient({
                             ) : (
                               <ArrowDownRight className="h-3.5 w-3.5" />
                             )}
-                            {positive ? `+${mv.quantity_change}` : mv.quantity_change}
+                            {positive
+                              ? `+${mv.quantity_change}`
+                              : mv.quantity_change}
                           </span>
                         </div>
                         <div className="text-slate-600 mt-0.5">
@@ -1276,15 +1619,16 @@ export default function PharmacyAdminPortalClient({
                   ))}
                 </div>
                 <span className="text-xs text-slate-500">
-                  Dispensing automatically deducts from earliest-expiring valid
-                  batches (FEFO)
+                  Dispensing deducts via FEFO and dispatches SMS/Email dosage
+                  guide to the patient
                 </span>
               </div>
 
               <div className="space-y-4">
                 {filteredRx.map((rx) => {
                   const isActionable =
-                    rx.status === 'PENDING' || rx.status === 'PARTIALLY_DISPENSED';
+                    rx.status === 'PENDING' ||
+                    rx.status === 'PARTIALLY_DISPENSED';
                   return (
                     <div
                       key={rx.id}
@@ -1356,7 +1700,8 @@ export default function PharmacyAdminPortalClient({
                                   {item.medicine_name} ({item.strength})
                                 </div>
                                 <div className="text-slate-500 mt-0.5">
-                                  {item.dosage_instruction} ({item.duration_days}d)
+                                  {item.dosage_instruction} (
+                                  {item.duration_days}d)
                                 </div>
                               </div>
                               <div className="text-right shrink-0 ml-3">
@@ -1366,7 +1711,9 @@ export default function PharmacyAdminPortalClient({
                                 </div>
                                 <div
                                   className={`text-[11px] font-medium ${
-                                    short ? 'text-rose-700' : 'text-emerald-700'
+                                    short
+                                      ? 'text-rose-700'
+                                      : 'text-emerald-700'
                                   }`}
                                 >
                                   Stock: {item.available_stock}
@@ -1402,8 +1749,8 @@ export default function PharmacyAdminPortalClient({
                       ) : (
                         rx.pharmacist_notes && (
                           <div className="text-xs text-slate-600 bg-slate-50 rounded-xl px-3.5 py-2">
-                            <strong>Dispensing Record:</strong> {rx.pharmacist_notes}{' '}
-                            ({rx.dispensed_by_name})
+                            <strong>Dispensing Record:</strong>{' '}
+                            {rx.pharmacist_notes} ({rx.dispensed_by_name})
                           </div>
                         )
                       )}
@@ -1428,8 +1775,9 @@ export default function PharmacyAdminPortalClient({
                     Pharmaceutical Procurement &amp; Vendor Pipeline
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Marking a Purchase Order as Received automatically creates
-                    validated medicine batches
+                    Receiving a shipment creates batches AND sends instant
+                    &ldquo;Medicine Arrived&rdquo; SMS &amp; Email alerts to
+                    waiting patients
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1463,7 +1811,6 @@ export default function PharmacyAdminPortalClient({
                 </div>
               </div>
 
-              {/* Purchase Orders List */}
               <div className="space-y-4">
                 {purchaseOrders.map((po) => (
                   <div
@@ -1492,9 +1839,9 @@ export default function PharmacyAdminPortalClient({
                           </span>
                         </div>
                         <div className="text-xs text-slate-500 mt-1">
-                          Created by {po.created_by_name} &bull; Expected Delivery:{' '}
-                          <strong>{po.expected_delivery}</strong> &bull; Order
-                          Total:{' '}
+                          Created by {po.created_by_name} &bull; Expected
+                          Delivery: <strong>{po.expected_delivery}</strong>{' '}
+                          &bull; Order Total:{' '}
                           <strong>
                             ₹{po.total_amount.toLocaleString('en-IN')}
                           </strong>
@@ -1530,7 +1877,9 @@ export default function PharmacyAdminPortalClient({
                         {(po.status === 'ORDERED' ||
                           po.status === 'IN_TRANSIT') && (
                           <button
-                            onClick={() => handleUpdatePOStatus(po.id, 'RECEIVED')}
+                            onClick={() =>
+                              handleUpdatePOStatus(po.id, 'RECEIVED')
+                            }
                             className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                           >
                             Receive Shipment into Stock
@@ -1574,7 +1923,6 @@ export default function PharmacyAdminPortalClient({
                 ))}
               </div>
 
-              {/* Contracted Suppliers Grid */}
               <div>
                 <h3 className="text-sm font-bold text-slate-900 mb-3">
                   Approved Pharmaceutical Distributors ({suppliers.length})
@@ -1723,11 +2071,16 @@ export default function PharmacyAdminPortalClient({
                     }
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white"
                   >
-                    {['Tablet', 'Capsule', 'Vial', 'Injection Pen', 'Inhaler', 'Syrup'].map(
-                      (f) => (
-                        <option key={f}>{f}</option>
-                      )
-                    )}
+                    {[
+                      'Tablet',
+                      'Capsule',
+                      'Vial',
+                      'Injection Pen',
+                      'Inhaler',
+                      'Syrup',
+                    ].map((f) => (
+                      <option key={f}>{f}</option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -2080,7 +2433,9 @@ export default function PharmacyAdminPortalClient({
 
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-slate-800">Order Line Items</span>
+                  <span className="font-bold text-slate-800">
+                    Order Line Items
+                  </span>
                   <button
                     type="button"
                     onClick={() =>
@@ -2132,7 +2487,9 @@ export default function PharmacyAdminPortalClient({
                         value={item.quantity_ordered}
                         onChange={(e) => {
                           const updated = [...poForm.items];
-                          updated[idx].quantity_ordered = Number(e.target.value);
+                          updated[idx].quantity_ordered = Number(
+                            e.target.value
+                          );
                           setPoForm({ ...poForm, items: updated });
                         }}
                         placeholder="Qty"
@@ -2181,7 +2538,9 @@ export default function PharmacyAdminPortalClient({
                 </label>
                 <input
                   value={poForm.notes}
-                  onChange={(e) => setPoForm({ ...poForm, notes: e.target.value })}
+                  onChange={(e) =>
+                    setPoForm({ ...poForm, notes: e.target.value })
+                  }
                   placeholder="Delivery gate or temperature logger instructions..."
                   className="w-full px-3 py-2 rounded-xl border border-slate-300"
                 />
@@ -2246,7 +2605,10 @@ export default function PharmacyAdminPortalClient({
                     required
                     value={supForm.contact_person}
                     onChange={(e) =>
-                      setSupForm({ ...supForm, contact_person: e.target.value })
+                      setSupForm({
+                        ...supForm,
+                        contact_person: e.target.value,
+                      })
                     }
                     className="w-full px-3 py-2 rounded-xl border border-slate-300"
                   />

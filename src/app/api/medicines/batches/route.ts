@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db';
 import { requireRole } from '@/lib/session';
+import { triggerRestockNotificationsForMedicine } from '@/lib/notifications';
 
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['PHARMACY_ADMIN']);
@@ -61,7 +62,15 @@ export async function POST(req: NextRequest) {
         );
       });
 
-      return NextResponse.json({ ok: true }, { status: 201 });
+      const notifiedPatientsCount = await triggerRestockNotificationsForMedicine(
+        db,
+        medicine_id
+      );
+
+      return NextResponse.json(
+        { ok: true, notifiedPatientsCount },
+        { status: 201 }
+      );
     }
 
     if (action === 'ADJUST_BATCH') {
@@ -85,7 +94,12 @@ export async function POST(req: NextRequest) {
       const batch = db
         .prepare('SELECT * FROM medicine_batches WHERE id = ?')
         .get(batch_id) as
-        | { id: number; medicine_id: number; quantity_remaining: number; batch_number: string }
+        | {
+            id: number;
+            medicine_id: number;
+            quantity_remaining: number;
+            batch_number: string;
+          }
         | undefined;
 
       if (!batch) {
@@ -114,10 +128,25 @@ export async function POST(req: NextRequest) {
         );
       });
 
-      return NextResponse.json({ ok: true, quantity_remaining: newQty });
+      let notifiedPatientsCount = 0;
+      if (actualChange > 0) {
+        notifiedPatientsCount = await triggerRestockNotificationsForMedicine(
+          db,
+          Number(batch.medicine_id)
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        quantity_remaining: newQty,
+        notifiedPatientsCount,
+      });
     }
 
-    return NextResponse.json({ error: 'Unsupported batch action.' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Unsupported batch action.' },
+      { status: 400 }
+    );
   } catch (err) {
     console.error('Batch mutation error:', err);
     return NextResponse.json(

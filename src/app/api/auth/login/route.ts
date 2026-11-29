@@ -15,6 +15,12 @@ interface DbUserRow {
   license_or_staff_id: string;
 }
 
+function portalName(role: UserRole): string {
+  if (role === 'DOCTOR') return 'Doctor Clinical Portal';
+  if (role === 'PHARMACY_ADMIN') return 'Pharmacy & Supply Chain Admin Portal';
+  return 'Patient Care Portal';
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -53,13 +59,11 @@ export async function POST(req: NextRequest) {
     }
 
     if (expectedRole && row.role !== expectedRole) {
-      const portalLabel =
-        row.role === 'DOCTOR'
-          ? 'Doctor Clinical Portal'
-          : 'Pharmacy & Supply Chain Admin Portal';
       return NextResponse.json(
         {
-          error: `This account belongs to the ${portalLabel}. Please switch portal tabs above to sign in.`,
+          error: `This account belongs to the ${portalName(
+            row.role
+          )}. Please switch portal tabs above to sign in.`,
         },
         { status: 403 }
       );

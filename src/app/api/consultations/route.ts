@@ -9,12 +9,14 @@ export async function GET() {
   }
 
   const db = getDb();
+  // Patient-requested appointments appear on the Doctor's queue ONLY after Administrator confirmation!
   const consultations = db
     .prepare(
       `SELECT c.*, p.full_name AS patient_name, p.mrn AS patient_mrn, u.full_name AS doctor_name
        FROM consultations c
        JOIN patients p ON p.id = c.patient_id
        JOIN users u ON u.id = c.doctor_id
+       WHERE c.status NOT IN ('PENDING_ADMIN_APPROVAL', 'REJECTED')
        ORDER BY c.scheduled_at DESC, c.id DESC`
     )
     .all();
@@ -55,8 +57,8 @@ export async function POST(req: NextRequest) {
     const result = db
       .prepare(
         `INSERT INTO consultations
-         (patient_id, doctor_id, scheduled_at, visit_type, status, chief_complaint, diagnosis, vitals_bp, vitals_hr, vitals_temp, clinical_notes, next_followup_date)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, chief_complaint, diagnosis, vitals_bp, vitals_hr, vitals_temp, clinical_notes, next_followup_date)
+         VALUES (?, ?, ?, ?, ?, 'DOCTOR', ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         patient_id,
@@ -123,7 +125,9 @@ export async function PATCH(req: NextRequest) {
 
     const status = String(body.status ?? existing.status);
     const diagnosis = String(body.diagnosis ?? existing.diagnosis);
-    const clinical_notes = String(body.clinical_notes ?? existing.clinical_notes);
+    const clinical_notes = String(
+      body.clinical_notes ?? existing.clinical_notes
+    );
     const vitals_bp = String(body.vitals_bp ?? existing.vitals_bp);
     const next_followup_date =
       body.next_followup_date !== undefined
@@ -134,7 +138,14 @@ export async function PATCH(req: NextRequest) {
       `UPDATE consultations
        SET status = ?, diagnosis = ?, clinical_notes = ?, vitals_bp = ?, next_followup_date = ?
        WHERE id = ?`
-    ).run(status, diagnosis, clinical_notes, vitals_bp, next_followup_date, id);
+    ).run(
+      status,
+      diagnosis,
+      clinical_notes,
+      vitals_bp,
+      next_followup_date,
+      id
+    );
 
     const updated = db
       .prepare(

@@ -2,6 +2,7 @@ import Link from 'next/link';
 import {
   Activity,
   ArrowRight,
+  BellRing,
   Boxes,
   CalendarClock,
   CheckCircle2,
@@ -9,14 +10,30 @@ import {
   HeartPulse,
   Pill,
   ShieldCheck,
+  Smartphone,
   Stethoscope,
   Truck,
+  UserCheck,
   UserPlus,
 } from 'lucide-react';
 import { getSessionUser } from '@/lib/session';
 
 export default async function HomePage() {
   const user = await getSessionUser();
+
+  const portalHref =
+    user?.role === 'DOCTOR'
+      ? '/doctor'
+      : user?.role === 'PHARMACY_ADMIN'
+      ? '/admin'
+      : '/patient';
+
+  const portalLabel =
+    user?.role === 'DOCTOR'
+      ? 'Doctor Portal'
+      : user?.role === 'PHARMACY_ADMIN'
+      ? 'Administrator Portal'
+      : 'Patient Portal';
 
   return (
     <div className="min-h-screen flex flex-col bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 text-white">
@@ -32,7 +49,7 @@ export default async function HomePage() {
                 Health-Circle
               </span>
               <span className="ml-2 text-xs font-medium px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                Foundation v1.0
+                Care Continuity v2.0
               </span>
             </div>
           </div>
@@ -40,10 +57,10 @@ export default async function HomePage() {
           <div className="flex items-center gap-3">
             {user ? (
               <Link
-                href={user.role === 'DOCTOR' ? '/doctor' : '/admin'}
+                href={portalHref}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-sm transition"
               >
-                Open {user.role === 'DOCTOR' ? 'Doctor Portal' : 'Pharmacy Admin Portal'}
+                Open {portalLabel}
                 <ArrowRight className="h-4 w-4" />
               </Link>
             ) : (
@@ -59,7 +76,7 @@ export default async function HomePage() {
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-sm transition"
                 >
                   <UserPlus className="h-4 w-4" />
-                  Register Staff
+                  Create Account
                 </Link>
               </>
             )}
@@ -72,186 +89,228 @@ export default async function HomePage() {
         <div className="max-w-3xl mb-12">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-800/90 border border-slate-700 text-xs font-medium text-teal-300 mb-5">
             <Activity className="h-3.5 w-3.5" />
-            Patient Follow-up &amp; Care Continuity Platform — Step 1 Foundation
+            Patient Follow-up, Pharmacy Supply Chain &amp; Care Continuity Platform
           </div>
           <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white">
-            Unified Clinical Care &amp;{' '}
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-teal-300 via-emerald-300 to-cyan-300">
-              Pharmacy Supply Chain
-            </span>{' '}
-            Management
+            Connected Care Across{' '}
+            <span className="text-transparent bg-clip-text bg-gradient-to-r from-teal-300 via-sky-300 to-indigo-300">
+              Doctors, Pharmacy Admins &amp; Patients
+            </span>
           </h1>
           <p className="mt-4 text-lg text-slate-300 leading-relaxed">
-            A dedicated hospital platform connecting outpatient doctors with inventory
-            pharmacists and supply chain managers in real time—ensuring uninterrupted
-            medication availability and laying the clinical backbone for automated
-            follow-up and investigation tracking.
+            Role-isolated hospital workflows linking clinical consultations,
+            FEFO pharmacy inventory &amp; supplier replenishment, administrator-confirmed
+            appointments, and automated Phone (SMS) + Email patient notifications.
           </p>
         </div>
 
-        {/* Dual Portal Cards */}
-        <div className="grid md:grid-cols-2 gap-6 mb-12">
+        {/* Three Portal Cards */}
+        <div className="grid lg:grid-cols-3 gap-6 mb-12">
           {/* Doctor Portal Card */}
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-teal-500/50 p-7 flex flex-col justify-between transition group shadow-xl">
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-teal-500/50 p-6 flex flex-col justify-between transition shadow-xl">
             <div>
               <div className="flex items-center justify-between mb-5">
-                <div className="h-12 w-12 rounded-xl bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-300">
-                  <Stethoscope className="h-6 w-6" />
+                <div className="h-11 w-11 rounded-xl bg-teal-500/15 border border-teal-500/30 flex items-center justify-center text-teal-300">
+                  <Stethoscope className="h-5 w-5" />
                 </div>
-                <span className="text-xs font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-teal-500/10 text-teal-300 border border-teal-500/20">
+                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-teal-500/10 text-teal-300 border border-teal-500/20">
                   Clinical Portal
                 </span>
               </div>
 
-              <h2 className="text-2xl font-bold text-white mb-2">
+              <h2 className="text-xl font-bold text-white mb-2">
                 Doctor Portal
               </h2>
-              <p className="text-sm text-slate-400 mb-6">
-                Designed for attending physicians, consultants, and outpatient care
-                specialists managing consultations, prescriptions, and care plans.
+              <p className="text-xs text-slate-400 mb-5">
+                For attending physicians &amp; consultants managing clinical
+                encounters, follow-up dates, and e-prescriptions.
               </p>
 
-              <ul className="space-y-3 text-sm text-slate-300 mb-8">
-                <li className="flex items-start gap-2.5">
+              <ul className="space-y-2.5 text-xs text-slate-300 mb-7">
+                <li className="flex items-start gap-2">
                   <CheckCircle2 className="h-4 w-4 text-teal-400 shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Patient Registry &amp; Allergies:</strong> Search MRNs,
-                    chronic conditions, and drug allergy alerts instantly.
-                  </span>
+                  <span>Patient MRN registry with drug allergy warnings</span>
                 </li>
-                <li className="flex items-start gap-2.5">
+                <li className="flex items-start gap-2">
                   <CheckCircle2 className="h-4 w-4 text-teal-400 shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Consultations &amp; Next Follow-up Scheduling:</strong>{' '}
-                    Record vitals, diagnoses, and structured follow-up dates.
-                  </span>
+                  <span>Confirmed consultation schedule &amp; follow-up dates</span>
                 </li>
-                <li className="flex items-start gap-2.5">
+                <li className="flex items-start gap-2">
                   <CheckCircle2 className="h-4 w-4 text-teal-400 shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Live-Stock E-Prescribing:</strong> Check real-time
-                    hospital pharmacy stock levels before prescribing.
-                  </span>
+                  <span>Live-stock e-prescribing with auto patient alerts</span>
                 </li>
               </ul>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-800">
+            <div className="flex items-center gap-2.5 pt-4 border-t border-slate-800">
               <Link
                 href="/login?role=DOCTOR"
-                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-sm transition"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-xs transition"
               >
                 Doctor Sign In
-                <ArrowRight className="h-4 w-4" />
+                <ArrowRight className="h-3.5 w-3.5" />
               </Link>
               <Link
                 href="/signup?role=DOCTOR"
-                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-sm transition"
+                className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs transition"
               >
-                Register Doctor
+                Register
               </Link>
             </div>
           </div>
 
-          {/* Pharmacy & Supply Chain Admin Portal Card */}
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-indigo-500/50 p-7 flex flex-col justify-between transition group shadow-xl">
+          {/* Administrator Portal Card */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-indigo-500/50 p-6 flex flex-col justify-between transition shadow-xl">
             <div>
               <div className="flex items-center justify-between mb-5">
-                <div className="h-12 w-12 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-300">
-                  <Boxes className="h-6 w-6" />
+                <div className="h-11 w-11 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-300">
+                  <Boxes className="h-5 w-5" />
                 </div>
-                <span className="text-xs font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
-                  Inventory &amp; Supply Chain
+                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
+                  Pharmacy &amp; Operations
                 </span>
               </div>
 
-              <h2 className="text-2xl font-bold text-white mb-2">
-                Pharmacy Administrator Portal
+              <h2 className="text-xl font-bold text-white mb-2">
+                Administrator Portal
               </h2>
-              <p className="text-sm text-slate-400 mb-6">
-                Purpose-built for <strong>Inventory Pharmacists</strong> and{' '}
-                <strong>Pharmacy Supply Chain Managers</strong> controlling medicine
-                stocks, batches, and vendor replenishment.
+              <p className="text-xs text-slate-400 mb-5">
+                Full operational authority for Inventory Pharmacists &amp; Supply
+                Chain Managers controlling stocks and booking confirmations.
               </p>
 
-              <ul className="space-y-3 text-sm text-slate-300 mb-8">
-                <li className="flex items-start gap-2.5">
+              <ul className="space-y-2.5 text-xs text-slate-300 mb-7">
+                <li className="flex items-start gap-2">
                   <Pill className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Medicine Stock Ledger &amp; FEFO Batches:</strong> Track
-                    batch numbers, expiry dates, cold-chain vaults, and audit logs.
-                  </span>
+                  <span>Medicine stock ledger, FEFO batches &amp; expiry control</span>
                 </li>
-                <li className="flex items-start gap-2.5">
+                <li className="flex items-start gap-2">
                   <Truck className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
                   <span>
-                    <strong>Supply Chain Restock Orders:</strong> Issue purchase
-                    orders to pharma suppliers and auto-ingest batches on delivery.
+                    Supplier restock POs (auto-notifies waiting patients on arrival!)
                   </span>
                 </li>
-                <li className="flex items-start gap-2.5">
+                <li className="flex items-start gap-2">
                   <ClipboardCheck className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
                   <span>
-                    <strong>Doctor Prescription Fulfillment Queue:</strong> Dispense
-                    prescriptions using automated First-Expired, First-Out deduction.
+                    Confirm patient appointment requests &amp; dispense prescriptions
                   </span>
                 </li>
               </ul>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-800">
+            <div className="flex items-center gap-2.5 pt-4 border-t border-slate-800">
               <Link
                 href="/login?role=PHARMACY_ADMIN"
-                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-sm transition"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-xs transition"
               >
-                Pharmacy Admin Sign In
-                <ArrowRight className="h-4 w-4" />
+                Admin Sign In
+                <ArrowRight className="h-3.5 w-3.5" />
               </Link>
               <Link
                 href="/signup?role=PHARMACY_ADMIN"
-                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-sm transition"
+                className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs transition"
               >
-                Register Admin
+                Register
+              </Link>
+            </div>
+          </div>
+
+          {/* Patient Portal Card */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-sky-500/50 p-6 flex flex-col justify-between transition shadow-xl">
+            <div>
+              <div className="flex items-center justify-between mb-5">
+                <div className="h-11 w-11 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-300">
+                  <UserCheck className="h-5 w-5" />
+                </div>
+                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                  Patient Care Access
+                </span>
+              </div>
+
+              <h2 className="text-xl font-bold text-white mb-2">
+                Patient Portal
+              </h2>
+              <p className="text-xs text-slate-400 mb-5">
+                Scoped, read-only personal portal for medication adherence,
+                restock alerts, and requesting doctor appointments.
+              </p>
+
+              <ul className="space-y-2.5 text-xs text-slate-300 mb-7">
+                <li className="flex items-start gap-2">
+                  <BellRing className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>
+                    Daily dosage reminders &amp; instant out-of-stock arrival alerts
+                  </span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <Smartphone className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>
+                    Multi-channel notifications via Phone (SMS) &amp; Email
+                  </span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <CalendarClock className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>
+                    View own prescriptions &amp; request appointments (Admin confirmed)
+                  </span>
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex items-center gap-2.5 pt-4 border-t border-slate-800">
+              <Link
+                href="/login?role=PATIENT"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition"
+              >
+                Patient Sign In
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+              <Link
+                href="/signup?role=PATIENT"
+                className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs transition"
+              >
+                Register
               </Link>
             </div>
           </div>
         </div>
 
-        {/* Architecture & Phased Continuity Roadmap Strip */}
+        {/* Security & Notification Architecture Strip */}
         <div className="rounded-2xl bg-slate-900/60 border border-slate-800 p-6 grid sm:grid-cols-3 gap-6">
           <div className="flex items-start gap-3">
             <ShieldCheck className="h-5 w-5 text-teal-400 shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-white">
-                Step 1: Hospital &amp; Stock Foundation (Active)
+                Strict Role Authority Separation
               </h3>
               <p className="text-xs text-slate-400 mt-1">
-                JWT role-isolated Doctor &amp; Pharmacy Admin portals backed by ACID
-                SQLite storage.
+                Patients only view their own prescriptions &amp; stock status;
+                appointment requests require Administrator confirmation.
               </p>
             </div>
           </div>
           <div className="flex items-start gap-3">
-            <CalendarClock className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+            <BellRing className="h-5 w-5 text-sky-400 shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-white">
-                Next: Missed Appointments &amp; Overdue Follow-ups
+                Automated Restock &amp; Dosage Alerts
               </h3>
               <p className="text-xs text-slate-400 mt-1">
-                Consultation schedules and follow-up dates are already structured for
-                automated continuity detection.
+                Receiving a pharmacy PO or batch automatically notifies waiting
+                patients that their out-of-stock medicine has arrived.
               </p>
             </div>
           </div>
           <div className="flex items-start gap-3">
-            <Activity className="h-5 w-5 text-indigo-400 shrink-0 mt-0.5" />
+            <Smartphone className="h-5 w-5 text-indigo-400 shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-white">
-                Next: Pending Investigations Tracker
+                Phone (SMS) + Email Delivery
               </h3>
               <p className="text-xs text-slate-400 mt-1">
-                Lab &amp; diagnostic orders will link directly onto patient MRNs and
-                clinical encounters.
+                Supports live SMTP &amp; Twilio/Fast2SMS gateways with built-in
+                delivery logging for every notification.
               </p>
             </div>
           </div>

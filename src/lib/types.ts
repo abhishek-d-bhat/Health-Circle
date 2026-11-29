@@ -1,4 +1,4 @@
-export type UserRole = 'DOCTOR' | 'PHARMACY_ADMIN';
+export type UserRole = 'DOCTOR' | 'PHARMACY_ADMIN' | 'PATIENT';
 
 export interface AuthUser {
   id: number;
@@ -10,8 +10,16 @@ export interface AuthUser {
   license_or_staff_id: string;
 }
 
+export interface DoctorDirectoryItem {
+  id: number;
+  full_name: string;
+  department: string;
+  sub_role: string;
+}
+
 export interface Patient {
   id: number;
+  user_id?: number | null;
   mrn: string;
   full_name: string;
   date_of_birth: string;
@@ -24,19 +32,37 @@ export interface Patient {
   chronic_conditions: string;
   primary_doctor_id: number | null;
   primary_doctor_name?: string;
+  primary_doctor_department?: string;
   created_at: string;
 }
+
+export type ConsultationStatus =
+  | 'PENDING_ADMIN_APPROVAL'
+  | 'SCHEDULED'
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'NO_SHOW'
+  | 'REJECTED';
 
 export interface Consultation {
   id: number;
   patient_id: number;
   patient_name?: string;
   patient_mrn?: string;
+  patient_phone?: string;
+  patient_email?: string;
   doctor_id: number;
   doctor_name?: string;
+  doctor_department?: string;
   scheduled_at: string;
   visit_type: string;
-  status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | 'NO_SHOW';
+  status: ConsultationStatus;
+  booked_by_role?: string;
+  admin_approved_by?: number | null;
+  admin_approved_by_name?: string | null;
+  admin_confirmed_at?: string | null;
+  admin_notes?: string;
   chief_complaint: string;
   diagnosis: string;
   vitals_bp: string;
@@ -91,7 +117,12 @@ export interface StockMovement {
   sku?: string;
   batch_id: number | null;
   batch_number?: string;
-  movement_type: 'RESTOCK_IN' | 'DISPENSE_OUT' | 'ADJUSTMENT' | 'EXPIRED_WRITE_OFF' | 'INITIAL_SEED';
+  movement_type:
+    | 'RESTOCK_IN'
+    | 'DISPENSE_OUT'
+    | 'ADJUSTMENT'
+    | 'EXPIRED_WRITE_OFF'
+    | 'INITIAL_SEED';
   quantity_change: number;
   reference_note: string;
   performed_by: number | null;
@@ -177,4 +208,78 @@ export interface PurchaseOrder {
   notes: string;
   created_at: string;
   items: PurchaseOrderItem[];
+}
+
+export type NotificationCategory =
+  | 'DOSAGE_REMINDER'
+  | 'STOCK_ARRIVED'
+  | 'APPOINTMENT_UPDATE'
+  | 'PRESCRIPTION_ISSUED';
+
+export interface PatientNotification {
+  id: number;
+  patient_id: number;
+  patient_name?: string;
+  patient_mrn?: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  phone_recipient: string;
+  email_recipient: string;
+  sms_status: string;
+  email_status: string;
+  sms_payload: string;
+  is_read: number;
+  related_entity_type: string;
+  related_entity_id: number | null;
+  created_at: string;
+}
+
+export type DoseSlot = 'MORNING' | 'AFTERNOON' | 'NIGHT';
+
+export interface DosageScheduleItem {
+  prescription_item_id: number;
+  prescription_id: number;
+  rx_number: string;
+  medicine_id: number;
+  medicine_name: string;
+  generic_name: string;
+  strength: string;
+  dosage_form: string;
+  dosage_instruction: string;
+  duration_days: number;
+  slot: DoseSlot;
+  slot_time_label: string;
+  taken_today: boolean;
+  taken_at: string | null;
+  pharmacy_availability: 'AVAILABLE' | 'LOW_STOCK' | 'OUT_OF_STOCK';
+}
+
+export interface PatientSanitizedRxItem {
+  id: number;
+  medicine_id: number;
+  medicine_name: string;
+  generic_name: string;
+  strength: string;
+  dosage_form: string;
+  dosage_instruction: string;
+  duration_days: number;
+  quantity_prescribed: number;
+  quantity_dispensed: number;
+  pharmacy_availability: 'AVAILABLE' | 'LOW_STOCK' | 'OUT_OF_STOCK';
+  waiting_restock_alert: boolean;
+}
+
+export interface PatientSanitizedPrescription {
+  id: number;
+  rx_number: string;
+  doctor_name: string;
+  doctor_department: string;
+  diagnosis_summary: string;
+  notes: string;
+  status: 'PENDING' | 'DISPENSED' | 'PARTIALLY_DISPENSED' | 'CANCELLED';
+  dispensed_at: string | null;
+  pharmacist_notes: string | null;
+  created_at: string;
+  items: PatientSanitizedRxItem[];
 }

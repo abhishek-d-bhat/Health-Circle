@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db';
 import { requireRole } from '@/lib/session';
+import { dispatchPatientNotification } from '@/lib/notifications';
 
 export async function GET() {
   const auth = await requireRole(['DOCTOR', 'PHARMACY_ADMIN']);
@@ -81,7 +82,9 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const patient_id = Number(body.patient_id);
-    const consultation_id = body.consultation_id ? Number(body.consultation_id) : null;
+    const consultation_id = body.consultation_id
+      ? Number(body.consultation_id)
+      : null;
     const diagnosis_summary = String(body.diagnosis_summary || '').trim();
     const notes = String(body.notes || '').trim();
     const items = Array.isArray(body.items) ? body.items : [];
@@ -102,7 +105,7 @@ export async function POST(req: NextRequest) {
       .get() as { max_id: number | bigint };
     const rx_number = `RX-2026-${401 + Number(maxRow.max_id)}`;
 
-    const rxId = withTransaction(db, () => {
+    const { rxId, medSummaryLines, outOfStockNames } = withTransaction(db, () => {
       const res = db
         .prepare(
           `INSERT INTO prescriptions
@@ -125,16 +128,29 @@ export async function POST(req: NextRequest) {
          VALUES (?, ?, ?, ?, ?, 0)`
       );
 
+      const insertWaitSub = db.prepare(
+        `INSERT INTO stock_alert_subscriptions
+         (patient_id, medicine_id, prescription_id, status)
+         VALUES (?, ?, ?, 'WAITING')`
+      );
+
+      const summaryLines: string[] = [];
+      const oosNames: string[] = [];
+
       for (const raw of items) {
         const medicine_id = Number(raw.medicine_id);
         const dosage_instruction = String(
           raw.dosage_instruction || 'As directed by physician'
         ).trim();
         const duration_days = Math.max(1, Number(raw.duration_days || 5));
-        const quantity_prescribed = Math.max(1, Number(raw.quantity_prescribed || 1));
+        const quantity_prescribed = Math.max(
+          1,
+          Number(raw.quantity_prescribed || 1)
+        );
         if (!medicine_id) {
           throw new Error('Invalid medicine in prescription items.');
         }
+
         insertItem.run(
           newRxId,
           medicine_id,
@@ -142,9 +158,55 @@ export async function POST(req: NextRequest) {
           duration_days,
           quantity_prescribed
         );
+
+        const medInfo = db
+          .prepare(
+            `SELECT
+               m.name, m.strength,
+               COALESCE((
+                 SELECT SUM(b.quantity_remaining)
+                 FROM medicine_batches b
+                 WHERE b.medicine_id = m.id AND b.expiry_date >= date('now')
+               ), 0) AS avail
+             FROM medicines m WHERE m.id = ?`
+          )
+          .get(medicine_id) as
+          | { name: string; strength: string; avail: number }
+          | undefined;
+
+        if (medInfo) {
+          summaryLines.push(
+            `${medInfo.name} ${medInfo.strength} (${dosage_instruction}, ${duration_days}d)`
+          );
+          if (Number(medInfo.avail) < quantity_prescribed) {
+            oosNames.push(`${medInfo.name} ${medInfo.strength}`);
+            insertWaitSub.run(patient_id, medicine_id, newRxId);
+          }
+        }
       }
 
-      return newRxId;
+      return {
+        rxId: newRxId,
+        medSummaryLines: summaryLines,
+        outOfStockNames: oosNames,
+      };
+    });
+
+    // Notify patient via In-App + Phone SMS + Email with dosage schedule & restock watch status!
+    const restockNote =
+      outOfStockNames.length > 0
+        ? ` Note: ${outOfStockNames.join(
+            ', '
+          )} is currently awaiting pharmacy restock — we will automatically notify you via SMS & Email as soon as stock arrives.`
+        : ' All prescribed medicines are currently available at the Hospital Pharmacy.';
+
+    await dispatchPatientNotification(db, {
+      patientId: patient_id,
+      category: 'PRESCRIPTION_ISSUED',
+      title: `New E-Prescription ${rx_number} by ${auth.user.full_name}`,
+      message: `Medications: ${medSummaryLines.join(' | ')}.${restockNote}`,
+      relatedEntityType: 'PRESCRIPTION',
+      relatedEntityId: rxId,
     });
 
     return NextResponse.json({ id: rxId, rx_number }, { status: 201 });
@@ -180,7 +242,7 @@ export async function PATCH(req: NextRequest) {
     const rx = db
       .prepare('SELECT * FROM prescriptions WHERE id = ?')
       .get(id) as
-      | { id: number; rx_number: string; status: string }
+      | { id: number; rx_number: string; patient_id: number; status: string }
       | undefined;
 
     if (!rx) {
@@ -197,7 +259,9 @@ export async function PATCH(req: NextRequest) {
           { status: 400 }
         );
       }
-      db.prepare("UPDATE prescriptions SET status = 'CANCELLED' WHERE id = ?").run(id);
+      db.prepare("UPDATE prescriptions SET status = 'CANCELLED' WHERE id = ?").run(
+        id
+      );
       return NextResponse.json({ ok: true, status: 'CANCELLED' });
     }
 
@@ -217,23 +281,31 @@ export async function PATCH(req: NextRequest) {
 
     const result = withTransaction(db, () => {
       const items = db
-        .prepare('SELECT * FROM prescription_items WHERE prescription_id = ?')
+        .prepare(
+          `SELECT pi.*, m.name AS medicine_name, m.strength
+           FROM prescription_items pi
+           JOIN medicines m ON m.id = pi.medicine_id
+           WHERE pi.prescription_id = ?`
+        )
         .all(id) as Array<{
         id: number;
         medicine_id: number;
+        medicine_name: string;
+        strength: string;
+        dosage_instruction: string;
         quantity_prescribed: number;
         quantity_dispensed: number;
       }>;
 
       let totalDispensedThisTurn = 0;
       let allFullyDispensed = true;
+      const dosageParts: string[] = [];
 
       for (const item of items) {
         let remainingNeeded =
           Number(item.quantity_prescribed) - Number(item.quantity_dispensed);
         if (remainingNeeded <= 0) continue;
 
-        // FEFO: First-Expired, First-Out valid batches
         const batches = db
           .prepare(
             `SELECT id, batch_number, quantity_remaining
@@ -250,7 +322,10 @@ export async function PATCH(req: NextRequest) {
         let dispensedForItem = 0;
         for (const batch of batches) {
           if (remainingNeeded <= 0) break;
-          const take = Math.min(remainingNeeded, Number(batch.quantity_remaining));
+          const take = Math.min(
+            remainingNeeded,
+            Number(batch.quantity_remaining)
+          );
           if (take <= 0) continue;
 
           db.prepare(
@@ -274,13 +349,34 @@ export async function PATCH(req: NextRequest) {
           totalDispensedThisTurn += take;
         }
 
-        const newTotalDispensed = Number(item.quantity_dispensed) + dispensedForItem;
+        const newTotalDispensed =
+          Number(item.quantity_dispensed) + dispensedForItem;
         db.prepare(
           'UPDATE prescription_items SET quantity_dispensed = ? WHERE id = ?'
         ).run(newTotalDispensed, item.id);
 
+        if (dispensedForItem > 0) {
+          dosageParts.push(
+            `${item.medicine_name} ${item.strength}: ${item.dosage_instruction}`
+          );
+        }
+
         if (newTotalDispensed < Number(item.quantity_prescribed)) {
           allFullyDispensed = false;
+          // Auto-subscribe patient for restock notification on remaining shortfall!
+          const existingSub = db
+            .prepare(
+              `SELECT id FROM stock_alert_subscriptions
+               WHERE patient_id = ? AND medicine_id = ? AND status = 'WAITING'`
+            )
+            .get(rx.patient_id, item.medicine_id);
+          if (!existingSub) {
+            db.prepare(
+              `INSERT INTO stock_alert_subscriptions
+               (patient_id, medicine_id, prescription_id, status)
+               VALUES (?, ?, ?, 'WAITING')`
+            ).run(rx.patient_id, item.medicine_id, id);
+          }
         }
       }
 
@@ -290,7 +386,9 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
-      const finalStatus = allFullyDispensed ? 'DISPENSED' : 'PARTIALLY_DISPENSED';
+      const finalStatus = allFullyDispensed
+        ? 'DISPENSED'
+        : 'PARTIALLY_DISPENSED';
       db.prepare(
         `UPDATE prescriptions
          SET status = ?, dispensed_by = ?, dispensed_at = datetime('now'), pharmacist_notes = ?
@@ -301,16 +399,34 @@ export async function PATCH(req: NextRequest) {
         pharmacist_notes ||
           (allFullyDispensed
             ? 'Dispensed in full using FEFO batch allocation.'
-            : 'Partially dispensed available stock; balance pending restock.'),
+            : 'Partially dispensed available stock; balance subscribed for restock alert.'),
         id
       );
 
-      return { status: finalStatus, unitsDispensed: totalDispensedThisTurn };
+      return {
+        status: finalStatus,
+        unitsDispensed: totalDispensedThisTurn,
+        dosageSummary: dosageParts.join(' | '),
+      };
+    });
+
+    await dispatchPatientNotification(db, {
+      patientId: Number(rx.patient_id),
+      category: 'DOSAGE_REMINDER',
+      title: `Medication Dispensed (${rx.rx_number}) — Daily Dosage Guide`,
+      message: `Your prescription ${rx.rx_number} is ${
+        result.status === 'DISPENSED' ? 'dispensed' : 'partially dispensed'
+      }. Please follow your dosage schedule: ${result.dosageSummary}.${
+        pharmacist_notes ? ` Pharmacist note: ${pharmacist_notes}` : ''
+      }`,
+      relatedEntityType: 'PRESCRIPTION',
+      relatedEntityId: id,
     });
 
     return NextResponse.json({ ok: true, ...result });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Failed to dispense prescription.';
+    const msg =
+      err instanceof Error ? err.message : 'Failed to dispense prescription.';
     if (msg.startsWith('INSUFFICIENT_STOCK:')) {
       return NextResponse.json(
         { error: msg.replace('INSUFFICIENT_STOCK: ', '') },
