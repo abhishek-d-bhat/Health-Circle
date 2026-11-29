@@ -1138,6 +1138,11 @@ export default function PharmacyAdminPortalClient({
                                   Requested by Patient
                                 </span>
                               )}
+                              {Number(a.is_home_doctor_general_case) === 1 && (
+                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-200">
+                                  ★ Priority Home-Doctor Patient
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs text-slate-500 mt-1">
                               Phone: <strong>{a.patient_phone || 'N/A'}</strong>{' '}
@@ -1180,6 +1185,12 @@ export default function PharmacyAdminPortalClient({
                             <strong>Reason / Symptoms:</strong>{' '}
                             {a.chief_complaint}
                           </div>
+                          {a.auto_recognized_snapshot && (
+                            <div className="mt-1.5 p-2.5 rounded-xl bg-teal-50/70 border border-teal-200 text-[11px] text-teal-900">
+                              <strong>Home-Doctor Auto-Recognition Context:</strong>{' '}
+                              {a.auto_recognized_snapshot}
+                            </div>
+                          )}
                         </div>
 
                         {isPending ? (

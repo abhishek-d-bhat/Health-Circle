@@ -10,23 +10,46 @@ export async function GET() {
   }
 
   const db = getDb();
-  const rxRows = db
-    .prepare(
-      `SELECT
-         r.*,
-         p.full_name AS patient_name,
-         p.mrn AS patient_mrn,
-         p.allergies AS patient_allergies,
-         d.full_name AS doctor_name,
-         d.department AS doctor_department,
-         ph.full_name AS dispensed_by_name
-       FROM prescriptions r
-       JOIN patients p ON p.id = r.patient_id
-       JOIN users d ON d.id = r.doctor_id
-       LEFT JOIN users ph ON ph.id = r.dispensed_by
-       ORDER BY r.id DESC`
-    )
-    .all() as Array<Record<string, unknown>>;
+
+  // STRICT ISOLATION: Doctors see ONLY prescriptions for patients assigned to them!
+  // Pharmacy Admins see all hospital prescriptions for central dispensing.
+  const rxRows =
+    auth.user.role === 'DOCTOR'
+      ? (db
+          .prepare(
+            `SELECT
+               r.*,
+               p.full_name AS patient_name,
+               p.mrn AS patient_mrn,
+               p.allergies AS patient_allergies,
+               d.full_name AS doctor_name,
+               d.department AS doctor_department,
+               ph.full_name AS dispensed_by_name
+             FROM prescriptions r
+             JOIN patients p ON p.id = r.patient_id
+             JOIN users d ON d.id = r.doctor_id
+             LEFT JOIN users ph ON ph.id = r.dispensed_by
+             WHERE p.primary_doctor_id = ?
+             ORDER BY r.id DESC`
+          )
+          .all(auth.user.id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT
+               r.*,
+               p.full_name AS patient_name,
+               p.mrn AS patient_mrn,
+               p.allergies AS patient_allergies,
+               d.full_name AS doctor_name,
+               d.department AS doctor_department,
+               ph.full_name AS dispensed_by_name
+             FROM prescriptions r
+             JOIN patients p ON p.id = r.patient_id
+             JOIN users d ON d.id = r.doctor_id
+             LEFT JOIN users ph ON ph.id = r.dispensed_by
+             ORDER BY r.id DESC`
+          )
+          .all() as Array<Record<string, unknown>>);
 
   const itemRows = db
     .prepare(
@@ -100,6 +123,23 @@ export async function POST(req: NextRequest) {
     }
 
     const db = getDb();
+    // STRICT ISOLATION: Verify patient belongs to this Doctor!
+    const ownsPatient = db
+      .prepare(
+        'SELECT id FROM patients WHERE id = ? AND primary_doctor_id = ?'
+      )
+      .get(patient_id, auth.user.id);
+
+    if (!ownsPatient) {
+      return NextResponse.json(
+        {
+          error:
+            'Access denied: You can only prescribe medications for patients assigned to your panel.',
+        },
+        { status: 403 }
+      );
+    }
+
     const maxRow = db
       .prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM prescriptions')
       .get() as { max_id: number | bigint };
@@ -192,7 +232,6 @@ export async function POST(req: NextRequest) {
       };
     });
 
-    // Notify patient via In-App + Phone SMS + Email with dosage schedule & restock watch status!
     const restockNote =
       outOfStockNames.length > 0
         ? ` Note: ${outOfStockNames.join(
@@ -242,7 +281,7 @@ export async function PATCH(req: NextRequest) {
     const rx = db
       .prepare('SELECT * FROM prescriptions WHERE id = ?')
       .get(id) as
-      | { id: number; rx_number: string; patient_id: number; status: string }
+      | { id: number; rx_number: string; patient_id: number; doctor_id: number; status: string }
       | undefined;
 
     if (!rx) {
@@ -253,6 +292,9 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (action === 'CANCEL') {
+      if (auth.user.role === 'DOCTOR' && Number(rx.doctor_id) !== auth.user.id) {
+        return NextResponse.json({ error: 'Access denied.' }, { status: 403 });
+      }
       if (rx.status === 'DISPENSED') {
         return NextResponse.json(
           { error: 'Cannot cancel an already dispensed prescription.' },
@@ -363,7 +405,6 @@ export async function PATCH(req: NextRequest) {
 
         if (newTotalDispensed < Number(item.quantity_prescribed)) {
           allFullyDispensed = false;
-          // Auto-subscribe patient for restock notification on remaining shortfall!
           const existingSub = db
             .prepare(
               `SELECT id FROM stock_alert_subscriptions

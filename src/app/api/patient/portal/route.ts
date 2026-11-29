@@ -8,10 +8,15 @@ import {
 import type {
   DosageScheduleItem,
   DoseSlot,
+  Patient,
   PatientSanitizedPrescription,
 } from '@/lib/types';
 
-function resolvePatientRecord(db: ReturnType<typeof getDb>, userId: number, email: string) {
+function resolvePatientRecord(
+  db: ReturnType<typeof getDb>,
+  userId: number,
+  email: string
+): Patient | undefined {
   return db
     .prepare(
       `SELECT
@@ -23,25 +28,7 @@ function resolvePatientRecord(db: ReturnType<typeof getDb>, userId: number, emai
        WHERE p.user_id = ? OR LOWER(p.email) = LOWER(?)
        LIMIT 1`
     )
-    .get(userId, email) as
-    | {
-        id: number;
-        mrn: string;
-        full_name: string;
-        date_of_birth: string;
-        gender: string;
-        blood_group: string;
-        phone: string;
-        email: string;
-        address: string;
-        allergies: string;
-        chronic_conditions: string;
-        primary_doctor_id: number | null;
-        primary_doctor_name: string | null;
-        primary_doctor_department: string | null;
-        created_at: string;
-      }
-    | undefined;
+    .get(userId, email) as unknown as Patient | undefined;
 }
 
 export async function GET() {
@@ -60,7 +47,14 @@ export async function GET() {
     );
   }
 
-  // 1. Sanitized Doctor directory for booking appointments
+  // Ensure user_id link is persisted if matched via email (auto-recognition on login!)
+  if (!patient.user_id) {
+    db.prepare('UPDATE patients SET user_id = ? WHERE id = ?').run(
+      auth.user.id,
+      patient.id
+    );
+  }
+
   const doctors = db
     .prepare(
       `SELECT id, full_name, department, sub_role
@@ -70,7 +64,6 @@ export async function GET() {
     )
     .all();
 
-  // 2. Patient's own prescriptions ONLY, with strictly sanitized availability status
   const rxRows = db
     .prepare(
       `SELECT
@@ -145,7 +138,11 @@ export async function GET() {
     const avail = Number(raw.raw_avail || 0);
     const reorder = Number(raw.reorder_level || 50);
     const pharmacy_availability: 'AVAILABLE' | 'LOW_STOCK' | 'OUT_OF_STOCK' =
-      avail <= 0 ? 'OUT_OF_STOCK' : avail <= reorder ? 'LOW_STOCK' : 'AVAILABLE';
+      avail <= 0
+        ? 'OUT_OF_STOCK'
+        : avail <= reorder
+        ? 'LOW_STOCK'
+        : 'AVAILABLE';
 
     const list = itemsByRx.get(rxId) || [];
     list.push({
@@ -205,12 +202,12 @@ export async function GET() {
     items: itemsByRx.get(Number(r.id)) || [],
   }));
 
-  // 3. Patient's own appointments ONLY
   const appointments = db
     .prepare(
       `SELECT
          c.id, c.doctor_id, c.scheduled_at, c.visit_type, c.status,
-         c.booked_by_role, c.admin_notes, c.admin_confirmed_at,
+         c.booked_by_role, c.is_home_doctor_general_case, c.auto_recognized_snapshot,
+         c.admin_notes, c.admin_confirmed_at,
          c.chief_complaint, c.diagnosis, c.next_followup_date, c.created_at,
          u.full_name AS doctor_name,
          u.department AS doctor_department
@@ -221,7 +218,6 @@ export async function GET() {
     )
     .all(patient.id);
 
-  // 4. Patient's own notifications ONLY
   const notifications = db
     .prepare(
       `SELECT *
@@ -261,16 +257,109 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. Patient Books Appointment -> Strictly PENDING_ADMIN_APPROVAL!
+    // 1. Configure Home / Family Doctor Auto-Recognition System
+    if (action === 'UPDATE_HOME_DOCTOR_RECOGNITION') {
+      const nextDoctorId = Number(
+        body.primary_doctor_id || patient.primary_doctor_id
+      );
+      const autoRecognize = body.home_doctor_auto_recognize ? 1 : 0;
+      const preferred_general_channel = String(
+        body.preferred_general_channel || patient.preferred_general_channel
+      ).trim();
+      const care_ideologies = String(
+        body.care_ideologies ?? patient.care_ideologies
+      ).trim();
+      const emergency_contact = String(
+        body.emergency_contact ?? patient.emergency_contact
+      ).trim();
+
+      const doctor = db
+        .prepare(
+          "SELECT id, full_name, department FROM users WHERE id = ? AND role = 'DOCTOR'"
+        )
+        .get(nextDoctorId) as
+        | { id: number; full_name: string; department: string }
+        | undefined;
+
+      if (!doctor) {
+        return NextResponse.json(
+          { error: 'Selected Home Doctor not found.' },
+          { status: 404 }
+        );
+      }
+
+      const docSurname =
+        doctor.full_name
+          .replace(/^Dr\.?\s*/i, '')
+          .trim()
+          .split(/\s+/)
+          .pop()
+          ?.toUpperCase()
+          .slice(0, 6) || 'DOC';
+      const mrnSuffix = patient.mrn.split('-').pop() || String(1000 + patient.id);
+      const newRecognitionCode = `HD-${docSurname}-${mrnSuffix}`;
+
+      db.prepare(
+        `UPDATE patients
+         SET primary_doctor_id = ?,
+             home_doctor_auto_recognize = ?,
+             preferred_general_channel = ?,
+             care_ideologies = ?,
+             emergency_contact = ?,
+             recognition_code = ?
+         WHERE id = ?`
+      ).run(
+        doctor.id,
+        autoRecognize,
+        preferred_general_channel,
+        care_ideologies,
+        emergency_contact,
+        newRecognitionCode,
+        patient.id
+      );
+
+      await dispatchPatientNotification(db, {
+        patientId: patient.id,
+        category: 'APPOINTMENT_UPDATE',
+        title: `Home Doctor Auto-Recognition ${
+          autoRecognize ? 'Enabled' : 'Updated'
+        } (${newRecognitionCode})`,
+        message: `Your designated Home/Family Doctor is ${doctor.full_name} (${doctor.department}). Auto-Recognition is ${
+          autoRecognize ? 'ACTIVE' : 'OFF'
+        } — general-case requests will automatically attach your medical history & care preferences.`,
+        relatedEntityType: 'PATIENT',
+        relatedEntityId: patient.id,
+      });
+
+      return NextResponse.json({
+        ok: true,
+        recognition_code: newRecognitionCode,
+        doctor_name: doctor.full_name,
+      });
+    }
+
+    // 2. Patient Books Appointment (Supports Home-Doctor Auto-Recognized General Cases -> Priority Admin Confirmation)
     if (action === 'BOOK_APPOINTMENT') {
-      const doctor_id = Number(body.doctor_id || patient.primary_doctor_id);
+      const useHomeRecognition =
+        Boolean(body.use_home_doctor_recognition) ||
+        (Number(patient.home_doctor_auto_recognize) === 1 &&
+          (!body.doctor_id ||
+            Number(body.doctor_id) === Number(patient.primary_doctor_id)));
+
+      const targetDoctorId = useHomeRecognition
+        ? Number(patient.primary_doctor_id || body.doctor_id)
+        : Number(body.doctor_id || patient.primary_doctor_id);
+
       const scheduled_at = String(body.scheduled_at || '').trim();
       const visit_type = String(
-        body.visit_type || 'Outpatient Consultation'
+        body.visit_type ||
+          (useHomeRecognition
+            ? 'Home-Doctor General Case'
+            : 'Outpatient Consultation')
       ).trim();
       const chief_complaint = String(body.chief_complaint || '').trim();
 
-      if (!doctor_id || !scheduled_at || !chief_complaint) {
+      if (!targetDoctorId || !scheduled_at || !chief_complaint) {
         return NextResponse.json(
           {
             error:
@@ -284,7 +373,7 @@ export async function POST(req: NextRequest) {
         .prepare(
           "SELECT id, full_name, department FROM users WHERE id = ? AND role = 'DOCTOR'"
         )
-        .get(doctor_id) as
+        .get(targetDoctorId) as
         | { id: number; full_name: string; department: string }
         | undefined;
 
@@ -295,18 +384,27 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Enforce least privilege: patient booking ALWAYS enters PENDING_ADMIN_APPROVAL
+      const autoSnapshot = useHomeRecognition
+        ? `[Auto-Recognized ${patient.recognition_code}] Allergies: ${
+            patient.allergies
+          } | Conditions: ${patient.chronic_conditions} | Care Ideology: ${
+            patient.care_ideologies || 'Standard'
+          } | Behavior Note: ${patient.behavior_patterns || 'On file'}`
+        : '';
+
       const res = db
         .prepare(
           `INSERT INTO consultations
-           (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, chief_complaint)
-           VALUES (?, ?, ?, ?, 'PENDING_ADMIN_APPROVAL', 'PATIENT', ?)`
+           (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, is_home_doctor_general_case, auto_recognized_snapshot, chief_complaint)
+           VALUES (?, ?, ?, ?, 'PENDING_ADMIN_APPROVAL', 'PATIENT', ?, ?, ?)`
         )
         .run(
           patient.id,
           doctor.id,
           new Date(scheduled_at).toISOString(),
           visit_type,
+          useHomeRecognition ? 1 : 0,
+          autoSnapshot,
           chief_complaint
         );
 
@@ -315,26 +413,34 @@ export async function POST(req: NextRequest) {
       await dispatchPatientNotification(db, {
         patientId: patient.id,
         category: 'APPOINTMENT_UPDATE',
-        title: `Appointment Request Submitted — Pending Admin Confirmation`,
-        message: `Your request to see ${doctor.full_name} (${doctor.department}) on ${new Date(
-          scheduled_at
-        ).toLocaleString()} has been sent to the Hospital Administrator for confirmation. You will receive an SMS & Email once confirmed.`,
+        title: useHomeRecognition
+          ? `Priority Home-Doctor Request Sent (${patient.recognition_code})`
+          : `Appointment Request Submitted — Pending Admin Confirmation`,
+        message: useHomeRecognition
+          ? `Auto-recognized you as ${doctor.full_name}'s Home-Doctor patient and attached your longitudinal medical & care-ideology profile. Sent as Priority Home-Doctor Patient to Hospital Administration for slot confirmation.`
+          : `Your request to see ${doctor.full_name} (${doctor.department}) on ${new Date(
+              scheduled_at
+            ).toLocaleString()} has been sent to the Hospital Administrator for confirmation.`,
         relatedEntityType: 'CONSULTATION',
         relatedEntityId: apptId,
       });
 
       return NextResponse.json(
-        { ok: true, id: apptId, status: 'PENDING_ADMIN_APPROVAL' },
+        {
+          ok: true,
+          id: apptId,
+          status: 'PENDING_ADMIN_APPROVAL',
+          is_home_doctor_general_case: useHomeRecognition ? 1 : 0,
+        },
         { status: 201 }
       );
     }
 
-    // 2. Patient Marks Today's Dose as Taken
+    // 3. Patient Marks Today's Dose as Taken
     if (action === 'LOG_DOSE') {
       const prescription_item_id = Number(body.prescription_item_id);
       const slot = String(body.slot || 'MORNING') as DoseSlot;
 
-      // Verify ownership: prescription_item must belong to this patient!
       const ownsItem = db
         .prepare(
           `SELECT pi.id
@@ -362,7 +468,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    // 3. Dispatch Dosage Reminder to Patient's Phone (SMS) & Email
+    // 4. Dispatch Dosage Reminder to Phone & Email
     if (action === 'SEND_DOSAGE_REMINDER') {
       const activeItems = db
         .prepare(
@@ -401,14 +507,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    // 4. Subscribe to Pharmacy Restock Alert for an Out-of-Stock Prescribed Medicine
+    // 5. Subscribe to Pharmacy Restock Alert
     if (action === 'SUBSCRIBE_RESTOCK') {
       const medicine_id = Number(body.medicine_id);
       const prescription_id = body.prescription_id
         ? Number(body.prescription_id)
         : null;
 
-      // Verify patient actually has this medicine on one of their prescriptions
       const hasRx = db
         .prepare(
           `SELECT pi.id, m.name, m.strength
@@ -424,7 +529,10 @@ export async function POST(req: NextRequest) {
 
       if (!hasRx) {
         return NextResponse.json(
-          { error: 'Restock alerts can only be enabled for your prescribed medicines.' },
+          {
+            error:
+              'Restock alerts can only be enabled for your prescribed medicines.',
+          },
           { status: 403 }
         );
       }
@@ -449,7 +557,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. Mark Notifications Read
+    // 6. Mark Notifications Read
     if (action === 'MARK_NOTIFICATIONS_READ') {
       db.prepare(
         'UPDATE notifications SET is_read = 1 WHERE patient_id = ?'

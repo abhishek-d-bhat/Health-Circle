@@ -11,6 +11,7 @@ export async function GET() {
 
   const db = getDb();
 
+  // Priority Home-Doctor Auto-Recognized pending requests surface right at the top!
   const appointments = db
     .prepare(
       `SELECT
@@ -19,6 +20,7 @@ export async function GET() {
          p.mrn AS patient_mrn,
          p.phone AS patient_phone,
          p.email AS patient_email,
+         p.recognition_code AS patient_recognition_code,
          d.full_name AS doctor_name,
          d.department AS doctor_department,
          adm.full_name AS admin_approved_by_name
@@ -28,6 +30,7 @@ export async function GET() {
        LEFT JOIN users adm ON adm.id = c.admin_approved_by
        ORDER BY
          CASE WHEN c.status = 'PENDING_ADMIN_APPROVAL' THEN 0 ELSE 1 END ASC,
+         c.is_home_doctor_general_case DESC,
          c.scheduled_at DESC`
     )
     .all();
@@ -57,7 +60,7 @@ export async function PATCH(req: NextRequest) {
   try {
     const body = await req.json();
     const id = Number(body.id);
-    const decision = String(body.decision || ''); // 'CONFIRM' | 'REJECT'
+    const decision = String(body.decision || '');
     const admin_notes = String(body.admin_notes || '').trim();
     const override_scheduled_at = body.scheduled_at
       ? new Date(String(body.scheduled_at)).toISOString()
@@ -65,7 +68,10 @@ export async function PATCH(req: NextRequest) {
 
     if (!id || !['CONFIRM', 'REJECT'].includes(decision)) {
       return NextResponse.json(
-        { error: 'Appointment ID and valid decision (CONFIRM or REJECT) are required.' },
+        {
+          error:
+            'Appointment ID and valid decision (CONFIRM or REJECT) are required.',
+        },
         { status: 400 }
       );
     }
@@ -86,6 +92,7 @@ export async function PATCH(req: NextRequest) {
           id: number;
           patient_id: number;
           scheduled_at: string;
+          is_home_doctor_general_case: number;
           doctor_name: string;
           doctor_department: string;
           status: string;
@@ -116,7 +123,11 @@ export async function PATCH(req: NextRequest) {
       auth.user.id,
       admin_notes ||
         (decision === 'CONFIRM'
-          ? `Confirmed by Administrator ${auth.user.full_name}.`
+          ? `Confirmed by Administrator ${auth.user.full_name}${
+              existing.is_home_doctor_general_case
+                ? ' (Priority Home-Doctor Patient)'
+                : ''
+            }.`
           : `Declined by Administrator ${auth.user.full_name} — please pick an alternate slot.`),
       id
     );
@@ -131,7 +142,11 @@ export async function PATCH(req: NextRequest) {
         patientId: Number(existing.patient_id),
         category: 'APPOINTMENT_UPDATE',
         title: `Appointment Confirmed with ${existing.doctor_name}`,
-        message: `Your appointment with ${existing.doctor_name} (${existing.doctor_department}) is officially CONFIRMED for ${formattedSlot}.${
+        message: `Your${
+          existing.is_home_doctor_general_case ? ' Home-Doctor' : ''
+        } appointment with ${existing.doctor_name} (${
+          existing.doctor_department
+        }) is officially CONFIRMED for ${formattedSlot}.${
           admin_notes ? ` Admin Note: ${admin_notes}` : ''
         }`,
         relatedEntityType: 'CONSULTATION',
@@ -143,7 +158,9 @@ export async function PATCH(req: NextRequest) {
         category: 'APPOINTMENT_UPDATE',
         title: `Appointment Request Update (${existing.doctor_name})`,
         message: `Your requested slot (${formattedSlot}) could not be confirmed.${
-          admin_notes ? ` Reason: ${admin_notes}` : ' Please request another available time in your Patient Portal.'
+          admin_notes
+            ? ` Reason: ${admin_notes}`
+            : ' Please request another available time in your Patient Portal.'
         }`,
         relatedEntityType: 'CONSULTATION',
         relatedEntityId: id,

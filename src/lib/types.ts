@@ -28,8 +28,17 @@ export interface Patient {
   phone: string;
   email: string;
   address: string;
+  emergency_contact: string;
   allergies: string;
   chronic_conditions: string;
+  medical_history: string;
+  prior_appointment_history: string;
+  behavior_patterns: string;
+  care_ideologies: string;
+  general_case_notes: string;
+  home_doctor_auto_recognize: number;
+  preferred_general_channel: string;
+  recognition_code: string;
   primary_doctor_id: number | null;
   primary_doctor_name?: string;
   primary_doctor_department?: string;
@@ -52,6 +61,8 @@ export interface Consultation {
   patient_mrn?: string;
   patient_phone?: string;
   patient_email?: string;
+  patient_behavior_patterns?: string;
+  patient_care_ideologies?: string;
   doctor_id: number;
   doctor_name?: string;
   doctor_department?: string;
@@ -59,6 +70,8 @@ export interface Consultation {
   visit_type: string;
   status: ConsultationStatus;
   booked_by_role?: string;
+  is_home_doctor_general_case?: number;
+  auto_recognized_snapshot?: string;
   admin_approved_by?: number | null;
   admin_approved_by_name?: string | null;
   admin_confirmed_at?: string | null;

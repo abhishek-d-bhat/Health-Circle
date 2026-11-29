@@ -9,17 +9,24 @@ export async function GET() {
   }
 
   const db = getDb();
-  // Patient-requested appointments appear on the Doctor's queue ONLY after Administrator confirmation!
+  // STRICT ISOLATION: Each Doctor ONLY sees confirmed consultations for their own patients!
   const consultations = db
     .prepare(
-      `SELECT c.*, p.full_name AS patient_name, p.mrn AS patient_mrn, u.full_name AS doctor_name
+      `SELECT
+         c.*,
+         p.full_name AS patient_name,
+         p.mrn AS patient_mrn,
+         p.behavior_patterns AS patient_behavior_patterns,
+         p.care_ideologies AS patient_care_ideologies,
+         u.full_name AS doctor_name
        FROM consultations c
        JOIN patients p ON p.id = c.patient_id
        JOIN users u ON u.id = c.doctor_id
-       WHERE c.status NOT IN ('PENDING_ADMIN_APPROVAL', 'REJECTED')
+       WHERE c.doctor_id = ?
+         AND c.status NOT IN ('PENDING_ADMIN_APPROVAL', 'REJECTED')
        ORDER BY c.scheduled_at DESC, c.id DESC`
     )
-    .all();
+    .all(auth.user.id);
 
   return NextResponse.json({ consultations });
 }
@@ -54,6 +61,23 @@ export async function POST(req: NextRequest) {
     }
 
     const db = getDb();
+    // STRICT ISOLATION: Verify patient belongs to this Doctor!
+    const ownsPatient = db
+      .prepare(
+        'SELECT id FROM patients WHERE id = ? AND primary_doctor_id = ?'
+      )
+      .get(patient_id, auth.user.id);
+
+    if (!ownsPatient) {
+      return NextResponse.json(
+        {
+          error:
+            'Access denied: You can only schedule or log consultations for patients assigned to you.',
+        },
+        { status: 403 }
+      );
+    }
+
     const result = db
       .prepare(
         `INSERT INTO consultations
@@ -113,12 +137,12 @@ export async function PATCH(req: NextRequest) {
 
     const db = getDb();
     const existing = db
-      .prepare('SELECT * FROM consultations WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
+      .prepare('SELECT * FROM consultations WHERE id = ? AND doctor_id = ?')
+      .get(id, auth.user.id) as Record<string, unknown> | undefined;
 
     if (!existing) {
       return NextResponse.json(
-        { error: 'Consultation not found.' },
+        { error: 'Consultation not found in your panel.' },
         { status: 404 }
       );
     }
@@ -137,14 +161,15 @@ export async function PATCH(req: NextRequest) {
     db.prepare(
       `UPDATE consultations
        SET status = ?, diagnosis = ?, clinical_notes = ?, vitals_bp = ?, next_followup_date = ?
-       WHERE id = ?`
+       WHERE id = ? AND doctor_id = ?`
     ).run(
       status,
       diagnosis,
       clinical_notes,
       vitals_bp,
       next_followup_date,
-      id
+      id,
+      auth.user.id
     );
 
     const updated = db

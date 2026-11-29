@@ -56,6 +56,7 @@ export function getDb(): DatabaseSyncInstance {
   initializeSchemaAndMigrate(db);
   seedIfEmpty(db);
   seedStep2IfNeeded(db);
+  seedStep3LongitudinalProfilesIfNeeded(db);
 
   globalForDb.__hcSqliteDb = db;
   return db;
@@ -87,8 +88,18 @@ function hasColumn(
   return cols.some((c) => c.name === colName);
 }
 
+function addColumnIfMissing(
+  db: DatabaseSyncInstance,
+  tableName: string,
+  colName: string,
+  colDef: string
+): void {
+  if (!hasColumn(db, tableName, colName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
+  }
+}
+
 function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
-  // 1. Base & Step 2 Tables
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,8 +125,17 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
       phone TEXT NOT NULL,
       email TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      emergency_contact TEXT NOT NULL DEFAULT '',
       allergies TEXT NOT NULL DEFAULT 'None known',
       chronic_conditions TEXT NOT NULL DEFAULT 'None',
+      medical_history TEXT NOT NULL DEFAULT '',
+      prior_appointment_history TEXT NOT NULL DEFAULT '',
+      behavior_patterns TEXT NOT NULL DEFAULT '',
+      care_ideologies TEXT NOT NULL DEFAULT '',
+      general_case_notes TEXT NOT NULL DEFAULT '',
+      home_doctor_auto_recognize INTEGER NOT NULL DEFAULT 1,
+      preferred_general_channel TEXT NOT NULL DEFAULT 'Morning OPD / Quick Family-Doctor Consult',
+      recognition_code TEXT NOT NULL DEFAULT '',
       primary_doctor_id INTEGER REFERENCES users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -128,6 +148,8 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
       visit_type TEXT NOT NULL DEFAULT 'Outpatient Consultation',
       status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('PENDING_ADMIN_APPROVAL', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW', 'REJECTED')),
       booked_by_role TEXT NOT NULL DEFAULT 'DOCTOR',
+      is_home_doctor_general_case INTEGER NOT NULL DEFAULT 0,
+      auto_recognized_snapshot TEXT NOT NULL DEFAULT '',
       admin_approved_by INTEGER REFERENCES users(id),
       admin_confirmed_at TEXT,
       admin_notes TEXT NOT NULL DEFAULT '',
@@ -243,7 +265,6 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
     );
   `);
 
-  // 2. Migrate existing Step 1 `users` table if its CHECK constraint lacks 'PATIENT'
   const usersMeta = db
     .prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
@@ -279,16 +300,68 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
-  } else if (!hasColumn(db, 'users', 'phone')) {
-    db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
+  } else {
+    addColumnIfMissing(db, 'users', 'phone', "TEXT NOT NULL DEFAULT ''");
   }
 
-  // 3. Migrate `patients` to add `user_id` if missing
-  if (!hasColumn(db, 'patients', 'user_id')) {
-    db.exec('ALTER TABLE patients ADD COLUMN user_id INTEGER REFERENCES users(id);');
-  }
+  // Idempotent column migrations for `patients` (Step 2 & Step 3 longitudinal + Home Doctor fields)
+  addColumnIfMissing(db, 'patients', 'user_id', 'INTEGER REFERENCES users(id)');
+  addColumnIfMissing(
+    db,
+    'patients',
+    'emergency_contact',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'medical_history',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'prior_appointment_history',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'behavior_patterns',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'care_ideologies',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'general_case_notes',
+    "TEXT NOT NULL DEFAULT ''"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'home_doctor_auto_recognize',
+    'INTEGER NOT NULL DEFAULT 1'
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'preferred_general_channel',
+    "TEXT NOT NULL DEFAULT 'Morning OPD / Quick Family-Doctor Consult'"
+  );
+  addColumnIfMissing(
+    db,
+    'patients',
+    'recognition_code',
+    "TEXT NOT NULL DEFAULT ''"
+  );
 
-  // 4. Migrate existing Step 1 `consultations` table if its CHECK constraint lacks 'PENDING_ADMIN_APPROVAL'
+  // Migrate `consultations`
   const consultsMeta = db
     .prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'consultations'"
@@ -308,6 +381,8 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
           visit_type TEXT NOT NULL DEFAULT 'Outpatient Consultation',
           status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('PENDING_ADMIN_APPROVAL', 'SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW', 'REJECTED')),
           booked_by_role TEXT NOT NULL DEFAULT 'DOCTOR',
+          is_home_doctor_general_case INTEGER NOT NULL DEFAULT 0,
+          auto_recognized_snapshot TEXT NOT NULL DEFAULT '',
           admin_approved_by INTEGER REFERENCES users(id),
           admin_confirmed_at TEXT,
           admin_notes TEXT NOT NULL DEFAULT '',
@@ -335,9 +410,21 @@ function initializeSchemaAndMigrate(db: DatabaseSyncInstance): void {
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
+  } else {
+    addColumnIfMissing(
+      db,
+      'consultations',
+      'is_home_doctor_general_case',
+      'INTEGER NOT NULL DEFAULT 0'
+    );
+    addColumnIfMissing(
+      db,
+      'consultations',
+      'auto_recognized_snapshot',
+      "TEXT NOT NULL DEFAULT ''"
+    );
   }
 
-  // 5. Create Step 2 Patient Portal & Notification Tables
   db.exec(`
     CREATE TABLE IF NOT EXISTS notifications (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -403,7 +490,7 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
         docHash,
         'DOCTOR',
         'Internal Medicine & Chronic Care',
-        'Senior Consultant Physician',
+        'Senior Consultant / Family Physician',
         'MCI-KA-48291'
       ).lastInsertRowid
     );
@@ -444,7 +531,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       ).lastInsertRowid
     );
 
-    // Suppliers
     const insertSupplier = db.prepare(`
       INSERT INTO suppliers (name, contact_person, email, phone, lead_time_days, reliability_rating, category_focus)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -494,7 +580,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
       ).lastInsertRowid
     );
 
-    // Medicines
     const insertMed = db.prepare(`
       INSERT INTO medicines (sku, name, generic_name, category, dosage_form, strength, unit, reorder_level, unit_price, storage_location, requires_cold_chain, preferred_supplier_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -835,11 +920,6 @@ function seedIfEmpty(db: DatabaseSyncInstance): void {
   });
 }
 
-/**
- * Idempotently seeds Step 2 Patient Portal accounts, out-of-stock waiting subscription,
- * pending admin appointment approval sample, and initial multi-channel notifications
- * even when upgrading an existing Step 1 SQLite database!
- */
 function seedStep2IfNeeded(db: DatabaseSyncInstance): void {
   const patUserCnt = db
     .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'PATIENT'")
@@ -891,20 +971,18 @@ function seedStep2IfNeeded(db: DatabaseSyncInstance): void {
         pRajeshwari.id
       );
 
-      // Seed a Patient-requested Appointment awaiting Administrator confirmation
       db.prepare(
         `INSERT INTO consultations
-         (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, chief_complaint, clinical_notes)
-         VALUES (?, ?, ?, 'Follow-up Visit', 'PENDING_ADMIN_APPROVAL', 'PATIENT', ?, ?)`
+         (patient_id, doctor_id, scheduled_at, visit_type, status, booked_by_role, is_home_doctor_general_case, chief_complaint, clinical_notes)
+         VALUES (?, ?, ?, 'Follow-up Visit', 'PENDING_ADMIN_APPROVAL', 'PATIENT', 1, ?, ?)`
       ).run(
         pRajeshwari.id,
         pRajeshwari.primary_doctor_id || 1,
         isoDateTimeOffset(2, 11, 30),
-        'Follow-up blood sugar & blood pressure review requested via Patient Portal',
-        'Requested by patient; awaiting Administrator slot confirmation.'
+        'Follow-up blood sugar & blood pressure review requested with Home Doctor',
+        'Requested by patient via Home Doctor Auto-Recognition; awaiting Administrator slot confirmation.'
       );
 
-      // Seed initial Dosage Reminder notification (SMS + Email logged)
       db.prepare(
         `INSERT INTO notifications
          (patient_id, category, title, message, phone_recipient, email_recipient, sms_status, email_status, sms_payload, is_read, related_entity_type)
@@ -941,7 +1019,6 @@ function seedStep2IfNeeded(db: DatabaseSyncInstance): void {
         pKavya.id
       );
 
-      // Give Kavya a PENDING prescription for out-of-stock Azithromycin 500 mg so when PO-2026-801 arrives, she immediately gets a STOCK_ARRIVED alert!
       const aziMed = db
         .prepare("SELECT id FROM medicines WHERE sku = 'MED-AZI-500'")
         .get() as { id: number } | undefined;
@@ -988,6 +1065,104 @@ function seedStep2IfNeeded(db: DatabaseSyncInstance): void {
           rxKavya
         );
       }
+    }
+  });
+}
+
+/**
+ * Idempotently populates longitudinal medical history, prior appointment history,
+ * behavioral patterns, care ideologies, and Home-Doctor recognition codes on existing patients.
+ */
+function seedStep3LongitudinalProfilesIfNeeded(db: DatabaseSyncInstance): void {
+  const needsSeed = db
+    .prepare(
+      "SELECT COUNT(*) as cnt FROM patients WHERE recognition_code = '' OR recognition_code IS NULL"
+    )
+    .get() as { cnt: number | bigint };
+
+  if (Number(needsSeed.cnt) === 0) {
+    return;
+  }
+
+  withTransaction(db, () => {
+    const updateProfile = db.prepare(`
+      UPDATE patients
+      SET emergency_contact = CASE WHEN emergency_contact = '' THEN ? ELSE emergency_contact END,
+          medical_history = CASE WHEN medical_history = '' THEN ? ELSE medical_history END,
+          prior_appointment_history = CASE WHEN prior_appointment_history = '' THEN ? ELSE prior_appointment_history END,
+          behavior_patterns = CASE WHEN behavior_patterns = '' THEN ? ELSE behavior_patterns END,
+          care_ideologies = CASE WHEN care_ideologies = '' THEN ? ELSE care_ideologies END,
+          general_case_notes = CASE WHEN general_case_notes = '' THEN ? ELSE general_case_notes END,
+          recognition_code = CASE WHEN recognition_code = '' THEN ? ELSE recognition_code END
+      WHERE mrn = ?
+    `);
+
+    updateProfile.run(
+      'Karthik Iyer (Son) • +91-98450-99012',
+      'Diagnosed T2DM (2018) & Essential Hypertension (2020). Cataract surgery (right eye, 2023). Maternal family history of diabetes.',
+      '2025-11: Annual metabolic checkup | 2026-03: Viral bronchitis managed conservatively | 2026-08: BP titration review.',
+      'Highly diligent with morning medications but occasionally skips evening dose when visiting grandchildren; experiences white-coat BP spikes during rushed clinic visits — settles after 5 minutes of calm conversation.',
+      'Prefers gradual lifestyle, walking, and South-Indian low-glycemic dietary adjustments before adding new pill classes; prefers vegetarian-shell capsules and morning OPD slots.',
+      'Family Doctor General Protocol: Safe antipyretic = Paracetamol 650mg; strictly avoid Penicillin-group antibiotics; check capillary glucose during any febrile illness.',
+      'HD-MEHTA-1001',
+      'HC-2026-1001'
+    );
+
+    updateProfile.run(
+      'Neha Menon (Spouse) • +91-98801-77221',
+      'PCI with drug-eluting stent to LAD (2024). Longstanding hypercholesterolemia. Ex-smoker (quit 2024).',
+      '2025-12: Post-stent 1-year echo (LVEF 58%) | 2026-06: Stress ECG negative for inducible ischemia.',
+      'High-stress corporate travel schedule; tends to downplay mild chest tightness or fatigue as acidity — requires direct, structured questioning.',
+      'Data-driven mindset; appreciates seeing lipid trend numbers and clear physiological rationale for statin adherence.',
+      'Home Cardiologist Protocol: Any exertional chest heaviness or jaw/arm discomfort warrants immediate ECG + Troponin before GI attribution.',
+      'HD-NAIR-1002',
+      'HC-2026-1002'
+    );
+
+    updateProfile.run(
+      'Imran Khan (Spouse) • +91-97412-55100',
+      'Childhood-onset atopic bronchial asthma; seasonal allergic rhinitis. No prior ICU admissions.',
+      '2025-10: Monsoon asthma flare | 2026-02: Spirometry FEV1 84% predicted.',
+      'Consistent with rescue inhaler use during dust/weather changes; sometimes stops controller inhaler early once wheezing resolves.',
+      'Prefers minimal oral steroids unless strictly necessary; appreciates spacer demonstration and warm steam/hydration guidance for mild upper-respiratory episodes.',
+      'General Case Note: Avoid Sulfa drugs and non-selective beta-blockers; check peak flow on any cough/fever call.',
+      'HD-MEHTA-1003',
+      'HC-2026-1003'
+    );
+
+    updateProfile.run(
+      'harish Gowda (Son) • +91-99002-11988',
+      'T2DM for 16 years (transitioned to basal insulin 2024); CKD Stage 2 (baseline eGFR 68).',
+      '2026-01: Nephrology co-review | 2026-07: Foot neuropathy screening (intact).',
+      'Keeps meticulous handwritten fasting sugar notebook; mildly anxious about hypoglycemia overnight.',
+      'Strong trust in long-term family physician advice; prefers Kannada/simple plain-language dosing charts involving his son on follow-up instructions.',
+      'General Case Note: Strictly avoid NSAIDs (renal protection); adjust insulin cautiously if oral intake drops during viral fever.',
+      'HD-MEHTA-1004',
+      'HC-2026-1004'
+    );
+
+    updateProfile.run(
+      'Ritu Sharma (Sister) • +91-96114-88332',
+      'Recurrent seasonal allergic & bacterial sinusitis; mild iron-deficiency anemia (2025).',
+      '2026-04: Allergic rhinitis consult | 2026-09: Routine CBC & ferritin follow-up.',
+      'Software engineer working late shifts; reaches out early via family-doctor general consult when sinus pressure starts.',
+      'Prefers targeted short-course therapy only when bacterial signs are clear; values transparent SMS/Email updates on pharmacy medicine availability.',
+      'General Case Note: Responds well to saline nasal irrigation + steam alongside targeted macrolide/beta-lactam when indicated.',
+      'HD-MEHTA-1005',
+      'HC-2026-1005'
+    );
+
+    // Fallback recognition codes for any custom patients created earlier
+    const remaining = db
+      .prepare(
+        "SELECT id, mrn FROM patients WHERE recognition_code = '' OR recognition_code IS NULL"
+      )
+      .all() as Array<{ id: number; mrn: string }>;
+    for (const r of remaining) {
+      db.prepare('UPDATE patients SET recognition_code = ? WHERE id = ?').run(
+        `HD-AUTO-${1000 + Number(r.id)}`,
+        r.id
+      );
     }
   });
 }
